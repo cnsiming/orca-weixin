@@ -2,7 +2,46 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { WeixinBridgeService, describeOrcaFailure } from './bridge'
+import { WeixinBridgeService, buildOrcaEnv, describeOrcaFailure, resolveOrcaBin } from './bridge'
+
+test('resolveOrcaBin and buildOrcaEnv resolve Windows resources/bin/orca.exe and preserve delimiters', () => {
+  const winCli = 'E:\\AI-APP\\Orca\\resources\\bin\\orca.exe'
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      env: {},
+      execPath: 'E:\\AI-APP\\Orca\\Orca.exe',
+      existsSync: (p) => p === winCli
+    }),
+    winCli
+  )
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      env: { ORCA_CLI_COMMAND: 'D:\\Custom\\orca.exe' },
+      execPath: 'E:\\AI-APP\\Orca\\Orca.exe',
+      existsSync: () => false
+    }),
+    'D:\\Custom\\orca.exe'
+  )
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'darwin',
+      env: {},
+      existsSync: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca'
+    }),
+    '/Applications/Orca.app/Contents/Resources/bin/orca'
+  )
+
+  const winEnv = buildOrcaEnv({ Path: 'C:\\Windows\\System32' }, winCli, 'win32')
+  assert.equal(winEnv.PATH, undefined)
+  assert.ok(winEnv.Path?.startsWith('E:\\AI-APP\\Orca\\resources\\bin;'))
+  assert.ok(winEnv.Path?.endsWith(';C:\\Windows\\System32'))
+  assert.equal(winEnv.Path?.includes('/Applications/Orca.app'), false)
+
+  const macEnv = buildOrcaEnv({ PATH: '/usr/local/bin' }, '/Applications/Orca.app/Contents/Resources/bin/orca', 'darwin')
+  assert.ok(macEnv.PATH?.startsWith('/Applications/Orca.app/Contents/Resources/bin:'))
+})
 
 function withUnsetTerminalHandle<T>(fn: () => Promise<T> | T): Promise<T> | T {
   const prev = process.env.ORCA_TERMINAL_HANDLE

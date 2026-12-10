@@ -46,22 +46,94 @@ const DEFAULT_CLI_PATH = path.join(PLUGIN_ROOT, 'bin', 'orca-weixin.mjs')
 
 const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
 const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
-const BRIDGE_TERMINAL_COMMAND = 'while :; do sleep 3600; done'
+const BRIDGE_TERMINAL_COMMAND =
+  process.platform === 'win32'
+    ? 'powershell.exe -NoLogo -NoProfile -Command "while ($true) { Start-Sleep -Seconds 3600 }"'
+    : 'while :; do sleep 3600; done'
 
-function resolveOrcaBin(): string {
-  if (process.env.ORCA_CLI_COMMAND?.trim()) {
-    return process.env.ORCA_CLI_COMMAND.trim()
+export interface ResolveOrcaBinOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+  existsSync?: (p: string) => boolean
+}
+
+export function resolveOrcaBin(opts: ResolveOrcaBinOptions = {}): string {
+  const platform = opts.platform ?? process.platform
+  const env = opts.env ?? process.env
+  const execPath = opts.execPath ?? process.execPath
+  const exists = opts.existsSync ?? fs.existsSync
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+
+  if (env.ORCA_CLI_COMMAND?.trim()) {
+    return env.ORCA_CLI_COMMAND.trim()
   }
-  const candidates = [
-    '/Applications/Orca.app/Contents/Resources/bin/orca',
-    path.join(process.env.HOME || '', '.local', 'bin', 'orca'),
-    '/opt/homebrew/bin/orca',
-    '/usr/local/bin/orca'
-  ]
+
+  const candidates =
+    platform === 'win32'
+      ? [
+          execPath ? pathMod.join(pathMod.dirname(execPath), 'resources', 'bin', 'orca.exe') : '',
+          env.LOCALAPPDATA
+            ? pathMod.join(env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+            : '',
+          env.ProgramFiles
+            ? pathMod.join(env.ProgramFiles, 'Orca', 'resources', 'bin', 'orca.exe')
+            : '',
+          env.USERPROFILE ? pathMod.join(env.USERPROFILE, '.local', 'bin', 'orca.exe') : ''
+        ]
+      : [
+          '/Applications/Orca.app/Contents/Resources/bin/orca',
+          pathMod.join(env.HOME || '', '.local', 'bin', 'orca'),
+          '/opt/homebrew/bin/orca',
+          '/usr/local/bin/orca'
+        ]
+
   for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p
+    if (p && exists(p)) return p
   }
-  return 'orca'
+  return platform === 'win32' ? 'orca.exe' : 'orca'
+}
+
+export function buildOrcaEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  orcaBin = '',
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const binDir = orcaBin && pathMod.isAbsolute(orcaBin) ? pathMod.dirname(orcaBin) : ''
+
+  const extraPaths =
+    platform === 'win32'
+      ? [
+          binDir,
+          baseEnv.LOCALAPPDATA
+            ? pathMod.join(baseEnv.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin')
+            : '',
+          baseEnv.ProgramFiles ? pathMod.join(baseEnv.ProgramFiles, 'Orca', 'resources', 'bin') : '',
+          baseEnv.USERPROFILE ? pathMod.join(baseEnv.USERPROFILE, '.local', 'bin') : ''
+        ].filter(Boolean)
+      : [
+          binDir,
+          '/Applications/Orca.app/Contents/Resources/bin',
+          pathMod.join(baseEnv.HOME || '', '.local', 'bin'),
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          '/usr/bin',
+          '/bin'
+        ].filter(Boolean)
+
+  const pathKey =
+    platform === 'win32'
+      ? Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'Path'
+      : 'PATH'
+  const existingPath = env[pathKey] || ''
+  const merged = [...new Set(extraPaths)]
+  env[pathKey] = existingPath
+    ? `${merged.join(delimiter)}${delimiter}${existingPath}`
+    : merged.join(delimiter)
+  return env
 }
 
 export type RunOrcaFn = (args: string[], opts?: { timeoutMs?: number }) => string
@@ -89,20 +161,10 @@ export interface DrainBridgeResult {
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
-  const extraPaths = [
-    '/Applications/Orca.app/Contents/Resources/bin',
-    path.join(process.env.HOME || '', '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin'
-  ]
-  const env = {
-    ...process.env,
-    PATH: `${extraPaths.join(':')}:${process.env.PATH || ''}`
-  }
+  const orcaBin = resolveOrcaBin()
+  const env = buildOrcaEnv(process.env, orcaBin)
   try {
-    return execFileSync(resolveOrcaBin(), args, {
+    return execFileSync(orcaBin, args, {
       encoding: 'utf-8',
       env,
       timeout: opts.timeoutMs ?? 15_000,

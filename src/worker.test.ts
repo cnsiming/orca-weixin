@@ -137,11 +137,16 @@ test('worker answers snapshot, config updates, QR generation with verify code, a
     assert.equal(boundSnap.maskedOwnerUserId, 'wxid***999@im.wechat')
     assert.equal(boundSnap.running, true)
 
-    // Verify state dir has 0700 and account.json has 0600 permissions
-    const dirMode = fs.statSync(stateDir).mode & 0o777
-    const accMode = fs.statSync(path.join(stateDir, 'account.json')).mode & 0o777
-    assert.equal(dirMode, 0o700)
-    assert.equal(accMode, 0o600)
+    // Verify state dir & account.json permissions (POSIX mode bits apply on non-Windows)
+    if (process.platform !== 'win32') {
+      const dirMode = fs.statSync(stateDir).mode & 0o777
+      const accMode = fs.statSync(path.join(stateDir, 'account.json')).mode & 0o777
+      assert.equal(dirMode, 0o700)
+      assert.equal(accMode, 0o600)
+    } else {
+      assert.ok(fs.statSync(stateDir).isDirectory())
+      assert.ok(fs.statSync(path.join(stateDir, 'account.json')).isFile())
+    }
 
     // Stop and clear activity
     const stopped = await worker.request('weixin.daemon.stop')

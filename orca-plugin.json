@@ -2,14 +2,14 @@
   "manifestVersion": 2,
   "id": "weixin-clawbot",
   "name": "WeChat ClawBot",
-  "version": "1.0.1",
-  "description": "Connect WeChat ClawBot (official Tencent iLink protocol) directly to your local Orca bots — QR login, multi-bot routing, and media transfer with zero cloud relay.",
+  "version": "1.0.2",
+  "description": "Connect WeChat ClawBot (official Tencent iLink protocol) directly to your local Orca bots — QR login, multi-bot routing, and media transfer with zero cloud relay (Windows compatibility fix fork).",
   "author": {
     "name": "Lukechu88",
     "url": "https://github.com/Lukechu88"
   },
-  "repository": "https://github.com/Lukechu88/orca-weixin",
-  "homepage": "https://github.com/Lukechu88/orca-weixin",
+  "repository": "https://github.com/cnsiming/orca-weixin",
+  "homepage": "https://github.com/cnsiming/orca-weixin",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
