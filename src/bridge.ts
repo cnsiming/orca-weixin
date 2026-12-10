@@ -1137,6 +1137,39 @@ export class WeixinBridgeService {
   // Dispatch to Orca
   // -------------------------------------------------------------------------
 
+  private renameDirectSubchatQuietly(sessionId: string): void {
+    const cleanId = sessionId.replace(/^orca_session_id:/, '').trim()
+    if (!cleanId) return
+    try {
+      this.runOrca(['chat', 'rename', '--session', cleanId, '--name', DIRECT_SUBCHAT_TITLE, '--json'], {
+        timeoutMs: 5_000
+      })
+    } catch {
+      // Best-effort: older Orca builds without `chat rename` continue normally.
+    }
+  }
+
+  private normalizePrefixedDirectSubchats(targetBot: string): void {
+    try {
+      const raw = this.runOrca(['bot', 'chats', '--bot', targetBot, '--json'], { timeoutMs: 6_000 })
+      const parsed = JSON.parse(raw) as {
+        result?: { chats?: Record<string, unknown>[] }
+        chats?: Record<string, unknown>[]
+      }
+      const chats = parsed?.result?.chats ?? parsed?.chats
+      if (!Array.isArray(chats)) return
+      for (const c of chats) {
+        if (!c || typeof c.id !== 'string' || c.closed === true || c.home === true) continue
+        const title = String(c.title ?? '').trim()
+        if (title.endsWith(`: ${DIRECT_SUBCHAT_TITLE}`) || title.endsWith(`：${DIRECT_SUBCHAT_TITLE}`)) {
+          this.renameDirectSubchatQuietly(c.id)
+        }
+      }
+    } catch {
+      // Best-effort only.
+    }
+  }
+
   /**
    * Resolve the `--chat` argument for `direct` mode on a target bot.
    * Orca 1.4.300+ accepts `<chat_id>` or `new` (titled from `--subject`) rather than a title string.
@@ -1166,7 +1199,12 @@ export class WeixinBridgeService {
           })
           .sort((a, b) => Number(b.lastActivityAt ?? 0) - Number(a.lastActivityAt ?? 0))
         if (matching.length > 0) {
-          return { chatArg: String(matching[0].id), isNew: false }
+          const chosen = matching[0]
+          const chosenId = String(chosen.id)
+          if (String(chosen.title ?? '').trim() !== DIRECT_SUBCHAT_TITLE) {
+            this.renameDirectSubchatQuietly(chosenId)
+          }
+          return { chatArg: chosenId, isNew: false }
         }
         return { chatArg: 'new', isNew: true }
       }
@@ -1191,10 +1229,12 @@ export class WeixinBridgeService {
 
     let args: string[]
     let isDirectEntry: boolean
+    let createdNewDirectChat = false
 
     if (routingMode === 'direct') {
       isDirectEntry = true
       const { chatArg, isNew } = this.resolveDirectChatTarget(targetBot)
+      createdNewDirectChat = isNew
       args = [
         'orchestration',
         'send',
@@ -1232,15 +1272,24 @@ export class WeixinBridgeService {
 
     const rawSend = this.runOrca(args)
     let requestId: string | null = null
+    let targetSession: string | null = null
     try {
       const sendJson = JSON.parse(rawSend) as {
-        result?: { messageId?: string; id?: string }
+        result?: { messageId?: string; id?: string; to?: string; toHandle?: string }
         messageId?: string
       }
       requestId = sendJson?.result?.messageId || sendJson?.result?.id || sendJson?.messageId || null
+      targetSession = sendJson?.result?.to || sendJson?.result?.toHandle || null
     } catch {
       const idMatch = rawSend.match(/messageId=(msg_[A-Za-z0-9_]+)/)
       requestId = idMatch?.[1] || null
+    }
+    if (createdNewDirectChat) {
+      if (targetSession && targetSession.startsWith('orca_session_id:')) {
+        this.renameDirectSubchatQuietly(targetSession)
+      } else {
+        this.normalizePrefixedDirectSubchats(targetBot)
+      }
     }
     return { isDirectEntry, requestId }
   }

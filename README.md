@@ -2,11 +2,11 @@
 
 > **Windows 兼容修复分支声明（Fork of [Lukechu88/orca-weixin](https://github.com/Lukechu88/orca-weixin) `v1.0.1`）**
 >
-> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，保留全部原有功能与协议实现，**仅针对 Windows 桌面端 Orca 做了以下兼容修复（v1.0.4）**：
+> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，保留全部原有功能与协议实现，**仅针对 Windows 桌面端 Orca 做了以下兼容修复（v1.0.5）**：
 > 1. **修复 Windows 下无法识别本地 Orca Bot 的问题**（`src/bridge.ts`）：`resolveOrcaBin()` 增加 Windows 探测逻辑，优先从当前 Electron 宿主目录自动定位 `resources\bin\orca.exe`（以及 `%LOCALAPPDATA%\Programs\Orca` / `Program Files\Orca`），避免裸命令 `orca` 误命中 `Orca.exe` 报 `Cannot find module '.../Orca/bot'`。
 > 2. **修复 Windows 下 `PATH` 拼接分隔符问题**（`src/bridge.ts`）：`buildOrcaEnv()` 在 Windows 下使用 `;` 并正确更新大小写不敏感的 `Path` 键，不再用 POSIX `:` 破坏原 `Path`。
 > 3. **修复自动创建桥接终端的跨平台保活命令**（`src/bridge.ts`）：Windows 下将 `BRIDGE_TERMINAL_COMMAND` 从 POSIX `while :; do sleep 3600; done` 替换为无 `$` 变量展开风险的 PowerShell 保活循环 `while (1) { Start-Sleep -Seconds 3600 }`（同时兼容 PowerShell 与 cmd）。
-> 4. **修复直达模式子会话复用**（`src/bridge.ts`）：`resolveDirectChatTarget()` 兼容新版 Orca 自动添加的前缀标题（如 `your owner's agent: 微信 ClawBot`），避免每发一条微信都新建空白子会话、丢失上下文。
+> 4. **修复直达模式子会话复用并自动去除 `your owner's agent:` 前缀**（`src/bridge.ts`）：`resolveDirectChatTarget()` 兼容新版 Orca 前缀标题并自动调用 `orca chat rename` 标准化为干净的 `微信 ClawBot`，避免每发一条微信新开空白窗或侧边栏标题被前缀截断。
 > 5. **增加 Bot 异常无回复告警机制**（`src/bridge.ts`）：当 Orca 返回 `ended its turn without...` 且宽限窗口内未收到真实回答时，自动取消微信「正在输入」状态并向微信推送明确告警（提示重试或 `/use` 切换 Bot），不再无限假死。
 > 6. **补齐 Windows 单元测试与权限断言适配**（`src/bridge.test.ts`、`src/worker.test.ts`）：新增双平台路径/环境变量、前缀子会话复用与无回复告警单测，并在 NTFS 环境下兼容 POSIX `chmod` 位校验。
 

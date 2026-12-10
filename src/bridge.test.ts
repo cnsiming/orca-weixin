@@ -329,6 +329,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
   await withUnsetTerminalHandle(async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-direct-'))
     const sendCalls: string[][] = []
+    const renameCalls: string[][] = []
     let polls = 0
 
     const bridge = new WeixinBridgeService({
@@ -372,6 +373,10 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
             })
           }
           throw new Error('Unknown command: bot chats')
+        }
+        if (args[0] === 'chat' && args[1] === 'rename') {
+          renameCalls.push(args)
+          return JSON.stringify({ ok: true, result: { name: '微信 ClawBot', applied: true } })
         }
         if (args[0] === 'orchestration' && args[1] === 'send') {
           sendCalls.push(args)
@@ -436,10 +441,14 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
 
       assert.equal(sendCalls.length, 3)
 
-      // 1. Existing open subchat -> uses most recent open chat ID, preserves user subject
+      // 1. Existing open subchat -> uses most recent open chat ID, strips prefix via chat rename
       assert.equal(sendCalls[0][sendCalls[0].indexOf('--to') + 1], 'bot:BotHasSubchat')
       assert.equal(sendCalls[0][sendCalls[0].indexOf('--chat') + 1], 'active-sub')
       assert.match(sendCalls[0][sendCalls[0].indexOf('--subject') + 1], /你好/)
+      assert.ok(
+        renameCalls.some((c) => c.includes('--session') && c.includes('active-sub') && c.includes('微信 ClawBot')),
+        'should auto-rename prefixed subchat to clean 微信 ClawBot title'
+      )
 
       // 2. Absent subchat -> uses --chat new with --subject "微信 ClawBot"
       assert.equal(sendCalls[1][sendCalls[1].indexOf('--to') + 1], 'bot:BotNoSubchat')
