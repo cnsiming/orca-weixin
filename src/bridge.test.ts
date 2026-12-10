@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { queryHistory, readHistoryText } from './history'
 import { assert, test } from 'orca/testing'
 import { WeixinBridgeService, buildOrcaEnv, describeOrcaFailure, resolveOrcaBin } from './bridge'
 
@@ -160,6 +161,8 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
     let polls = 0
     let createCount = 0
     let inboxPolls = 0
+    const inboundText = '  测试一下\n' + '长消息'.repeat(24_000) + '  '
+    const outboundText = '你好，已通过 orchestration reply 回复！' + '长回复'.repeat(1_500) + '结束。'
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
@@ -237,7 +240,7 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
               type: 'status',
               thread_id: 'msg_req_unified_1',
               from_handle: 'orca_session_id:s1',
-              body: '你好，已通过 orchestration reply 回复！',
+              body: outboundText,
               payload: JSON.stringify({
                 requestId: 'msg_req_unified_1',
                 botAnswer: { from: 'Entry', answers: 'your question' }
@@ -249,6 +252,7 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
         throw new Error(`Unexpected orca command: ${args.join(' ')}`)
       },
       async fetchFn(url, init) {
+        if (String(url) === 'https://fixture.invalid/image') return new Response('fixture image')
         if (String(url).endsWith('/getupdates')) {
           return Response.json({
             msgs:
@@ -259,7 +263,19 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
                       from_user_id: 'owner',
                       message_type: 1,
                       context_token: 'ctx-1',
-                      item_list: [{ type: 1, text_item: { text: '测试一下' } }]
+                      item_list: [
+                        { type: 1, text_item: { text: inboundText } },
+                        { type: 2, image_item: {
+                          file_name: '原始照片.png', mid_size: 16,
+                          media: { full_url: 'https://fixture.invalid/image' }
+                        } }
+                      ]
+                    },
+                    {
+                      message_id: 'wx-untrusted',
+                      from_user_id: 'untrusted',
+                      message_type: 1,
+                      item_list: [{ type: 1, text_item: { text: '不应归档' } }]
                     }
                   ]
                 : []
@@ -295,7 +311,7 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
 
       await bridge.start()
       const deadline = Date.now() + 4500
-      while (sentWeixin.length === 0 && Date.now() < deadline) {
+      while (!bridge.store.getDeliveredReqs()['msg_req_unified_1'] && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50))
       }
 
@@ -310,14 +326,34 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
       assert.equal(sentPrompts.length, 1)
       assert.match(sentPrompts[0], /orca orchestration reply --id/, 'prompt should instruct bot to use orchestration reply')
 
-      assert.deepEqual(sentWeixin, [
-        {
-          to: 'owner',
-          contextToken: 'ctx-1',
-          text: '你好，已通过 orchestration reply 回复！'
-        }
-      ])
+      assert.ok(sentWeixin.length > 1)
+      assert.ok(sentWeixin.every((send) => send.to === 'owner' && send.contextToken === 'ctx-1'))
+      assert.equal(sentWeixin.map((send) => send.text).join(''), outboundText)
       assert.ok(bridge.store.getDeliveredReqs()['msg_req_unified_1'], 'request should be marked delivered')
+      const history = await queryHistory(root, {})
+      assert.equal(history.entries.length, 2)
+      const inbound = history.entries.find((entry) => entry.direction === 'inbound')!
+      const outbound = history.entries.find((entry) => entry.direction === 'outbound')!
+      for (const [entry, expected] of [[inbound, inboundText], [outbound, outboundText]] as const) {
+        assert.equal(entry.botName, 'Entry')
+        assert.equal(entry.status, 'ok')
+        assert.equal(entry.requestId, 'msg_req_unified_1')
+        assert.equal(entry.hasMoreText, true)
+        let body = ''
+        let offset: number | null = 0
+        while (offset !== null) {
+          const chunk = await readHistoryText(root, { ...entry.position, offset })
+          body += chunk.text
+          offset = chunk.nextOffset
+        }
+        assert.equal(body, expected)
+      }
+      assert.equal(inbound.attachments[0].kind, 'image')
+      assert.equal(inbound.attachments[0].fileName, '原始照片.png')
+      assert.equal(inbound.attachments[0].size, Buffer.byteLength('fixture image'))
+      assert.ok(path.isAbsolute(inbound.attachments[0].path!))
+      assert.ok(inbound.attachments[0].identity?.ino)
+      assert.equal(fs.readFileSync(inbound.attachments[0].path!, 'utf8'), 'fixture image')
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
@@ -432,6 +468,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
         savedAt: ''
       })
       bridge.store.saveConfig({ routingMode: 'direct', defaultBot: 'BotHasSubchat' })
+      fs.writeFileSync(path.join(root, 'history'), 'simulate a history directory failure')
 
       await bridge.start()
       const deadline = Date.now() + 2500
@@ -458,6 +495,75 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
       // 3. Legacy CLI without `bot chats` -> falls back to literal title
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--to') + 1], 'bot:BotLegacyCli')
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--chat') + 1], '微信 ClawBot')
+      await bridge.stop()
+      assert.equal(bridge.getPendingRequests().length, 3)
+      assert.equal(bridge.store.getActivity().filter((entry) => entry.direction === 'inbound').length, 3)
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('unified cross-Bot forwarding preserves the target and request for the CLI reply', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cross-'))
+    const calls: string[][] = []
+    let prompt = ''
+    let polls = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        calls.push(args)
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [
+            { id: '1', name: 'Entry', agent: 'codex' },
+            { id: '2', name: 'Analyst', agent: 'codex' }
+          ] } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({ result: { terminals: [
+            { handle: 'term_fixture', title: 'WeChat Bridge', connected: true }
+          ] } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          prompt = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8')
+          return JSON.stringify({ result: { messageId: 'fixture-wechat-req' } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected Orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url) {
+        if (String(url).endsWith('/getupdates')) {
+          return Response.json({ msgs: polls++ ? [] : [{
+            message_id: 'fixture-wechat-cross', from_user_id: 'owner', message_type: 1,
+            item_list: [{ type: 1, text_item: { text: '@Analyst 查询销售' } }]
+          }] })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+    try {
+      bridge.store.saveAccount({
+        accountId: 'fixture', botToken: 'fixture', ownerUserId: 'owner',
+        baseUrl: 'https://fixture.invalid', cdnBaseUrl: 'https://fixture.invalid', savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+      await bridge.start()
+      const deadline = Date.now() + 2_500
+      while (!prompt && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+      await bridge.stop()
+      const send = calls.find((args) => args[0] === 'orchestration' && args[1] === 'send')
+      assert.ok(send)
+      assert.equal(send[send.indexOf('--to') + 1], 'bot:Entry')
+      assert.match(prompt, /orchestration send --to "bot:Analyst"/)
+      assert.match(prompt, /send --to "owner" --bot "Analyst" --history-req <原始微信请求ID>/)
+      const [inbound] = (await queryHistory(root, {})).entries
+      assert.equal(inbound.botName, 'Analyst')
+      assert.equal(inbound.requestId, 'fixture-wechat-req')
+      assert.equal(inbound.text, '@Analyst 查询销售')
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
@@ -550,6 +656,12 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
       const logContent = fs.readFileSync(logFile, 'utf-8')
       assert.match(logContent, /\[createSenderTerminal\]/)
       assert.match(logContent, /\[dispatch\]/)
+      await bridge.stop()
+      const history = await queryHistory(root, {})
+      assert.deepEqual(history.entries.filter((entry) => entry.direction === 'inbound').map((entry) => [
+        entry.text, entry.status, Boolean(entry.error)
+      ]), [['second', 'error', true], ['first', 'error', true]])
+      assert.equal(history.entries.filter((entry) => entry.direction === 'outbound').length, 2)
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
@@ -797,13 +909,15 @@ test('fallback notice without real answer cancels typing and alerts WeChat after
       await bridge.start()
 
       const deadline = Date.now() + 5000
-      while (sentWeixin.length === 0 && Date.now() < deadline) {
+      while ((!sentWeixin.length || bridge.getPendingRequests().length > 0) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 30))
       }
 
       assert.equal(sentWeixin.length, 1)
       assert.match(sentWeixin[0], /兔斯基.*本轮未正常返回/)
       assert.equal(bridge.getPendingRequests().length, 0)
+      const history = await queryHistory(root, {})
+      assert.equal(history.entries.find((entry) => entry.direction === 'outbound')?.text, sentWeixin[0])
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })

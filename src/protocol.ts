@@ -25,6 +25,64 @@ export interface ActivityEntry {
   status: 'ok' | 'pending' | 'error'
 }
 
+export interface HistoryAttachment {
+  kind: 'image' | 'file' | 'video'
+  path?: string
+  fileName?: string
+  size?: number
+  error?: string
+  identity?: { dev: string; ino: string; mtimeNs: string; size: string }
+  availability?: 'present' | 'missing' | 'unavailable'
+  previewPath?: string
+  previewError?: string
+}
+
+export interface HistoryEntry {
+  id: string
+  timestamp: number
+  direction: 'inbound' | 'outbound'
+  botName: string
+  text: string
+  quote?: string
+  attachments: HistoryAttachment[]
+  status: 'ok' | 'error'
+  error?: string
+  requestId?: string
+}
+
+export interface HistoryQuery {
+  month?: string
+  day?: string
+  keyword?: string
+  botName?: string
+  before?: number
+}
+
+export interface HistoryPosition {
+  month: string
+  id: string
+  start: number
+  end: number
+}
+
+export interface HistoryPreview extends HistoryEntry {
+  position: HistoryPosition
+  hasMoreText: boolean
+}
+
+export interface HistoryPage {
+  month: string
+  months: string[]
+  entries: HistoryPreview[]
+  before: number
+  nextBefore: number | null
+}
+
+export interface HistoryText {
+  text: string
+  nextOffset: number | null
+}
+
 export interface QrViewState {
   active: boolean
   status:
@@ -102,12 +160,15 @@ declare module 'orca' {
     'weixin.qr.cancel': { output: WeixinSnapshot }
     'weixin.daemon.start': { output: WeixinSnapshot }
     'weixin.daemon.stop': { output: WeixinSnapshot }
-    'weixin.daemon.drain': { input?: { timeoutMs?: number }; output: DrainResponse }
+    'weixin.daemon.drain': { input: { timeoutMs?: number } | undefined; output: DrainResponse }
     'weixin.daemon.restart': { output: WeixinSnapshot }
     'weixin.pending': { output: { pending: PendingReplyInfo[]; pendingReqsFile: string } }
     'weixin.account.logout': { output: WeixinSnapshot }
     'weixin.config.update': { input: ConfigUpdateInput; output: WeixinSnapshot }
     'weixin.activity.clear': { output: WeixinSnapshot }
+    'weixin.history.page': { input: HistoryQuery; output: HistoryPage }
+    'weixin.history.text': { input: HistoryPosition & { offset: number }; output: HistoryText }
+    'weixin.history.attachment.copy': { input: HistoryPosition & { index: number }; output: { copied: boolean } }
   }
   interface PluginPanelEvents {
     'weixin.state': WeixinSnapshot

@@ -2,10 +2,12 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { appendHistory, attachmentFileMetadata } from '../bin/history.cjs'
 
 import {
   DEFAULT_BASE_URL,
   DEFAULT_CDN_BASE_URL,
+  MessageItemType,
   MessageType,
   STALE_TOKEN_ERRCODE,
   TypingStatus,
@@ -19,11 +21,15 @@ import {
   pollQRStatus,
   sendText,
   sendTyping,
-  type FetchLike
+  type DownloadedMedia,
+  type FetchLike,
+  type WeixinMessage
 } from './ilink'
 import type {
   ConfigUpdateInput,
   ConnectionState,
+  HistoryAttachment,
+  HistoryEntry,
   OrcaBotInfo,
   QrViewState,
   WeixinSnapshot
@@ -38,6 +44,7 @@ import {
   resolveEntryBotName
 } from './routing'
 import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
+import { HistoryAttachmentPreviews } from './history-attachments'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -287,6 +294,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export class WeixinBridgeService {
   readonly store: StateStore
+  readonly historyPreviews: HistoryAttachmentPreviews
   private readonly assetsDir: string
   private readonly cliPath: string
   private readonly fetchFn: FetchLike
@@ -322,6 +330,7 @@ export class WeixinBridgeService {
   constructor(opts: WeixinBridgeOptions = {}) {
     this.store = new StateStore(opts.stateDir)
     this.assetsDir = opts.assetsDir ?? DEFAULT_ASSETS_DIR
+    this.historyPreviews = new HistoryAttachmentPreviews(this.assetsDir)
     this.cliPath = opts.cliPath ?? DEFAULT_CLI_PATH
     this.fallbackGraceMs = opts.fallbackGraceMs ?? 4_000
     this.fetchFn = opts.fetchFn ?? fetch
@@ -1073,7 +1082,11 @@ export class WeixinBridgeService {
 
   async dispose(): Promise<void> {
     this.cancelQrInternal()
-    await this.stop()
+    try {
+      await this.stop()
+    } finally {
+      await this.historyPreviews.dispose()
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1298,9 +1311,28 @@ export class WeixinBridgeService {
   // iLink Long-Poll Loop
   // -------------------------------------------------------------------------
 
+  private async sendLoggedText(
+    opts: Parameters<typeof sendText>[0],
+    botName: string,
+    requestId?: string
+  ): Promise<void> {
+    const entry: Omit<HistoryEntry, 'id'> = {
+      timestamp: Date.now(), direction: 'outbound', botName, text: opts.text, attachments: [],
+      status: 'ok', requestId
+    }
+    try {
+      await sendText(opts)
+    } catch (err) {
+      entry.status = 'error'
+      entry.error = err instanceof Error ? err.message : String(err)
+      throw err
+    } finally {
+      await appendHistory(this.store.dir, entry)
+    }
+  }
+
   private async runUpdatesLoop(account: AccountRecord, signal: AbortSignal): Promise<void> {
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
-    const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL
     const token = account.botToken
     let getUpdatesBuf = this.store.getSyncBuf()
     let nextTimeoutMs = 35_000
@@ -1389,260 +1421,7 @@ export class WeixinBridgeService {
             this.store.setContextToken(fromUserId, msg.context_token)
           }
 
-          const { text, quoteSummary, mediaItems } = extractMessageContent(msg)
-          const downloaded = []
-          for (const mItem of mediaItems) {
-            try {
-              const dl = await downloadInboundMedia(
-                mItem,
-                this.store.inboundDir,
-                cdnBaseUrl,
-                this.fetchFn
-              )
-              if (dl) downloaded.push(dl)
-            } catch (err) {
-              this.log(`Media download failed: ${String(err)}`)
-            }
-          }
-
-          if (!text && downloaded.length === 0) continue
-
-          this.refreshBots()
-          const cfg = this.store.getConfig()
-          const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
-          const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
-          const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
-
-          if (routeInfo.kind === 'list_agents') {
-            const reply = formatAgentsListReply({
-              routingMode: cfg.routingMode,
-              entryBot,
-              defaultBot,
-              bots: this.bots
-            })
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: reply,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'outbound',
-              botName: 'Command',
-              snippet: '/agents -> 已返回可用 Bot 列表',
-              status: 'ok'
-            })
-            this.emit()
-            continue
-          }
-
-          if (routeInfo.kind === 'switch_agent') {
-            const resolved = resolveBotName(routeInfo.rawTarget, this.bots)
-            if (!resolved) {
-              const available = this.bots.map((b) => b.name).join('、') || entryBot
-              await sendText({
-                baseUrl,
-                token,
-                to: fromUserId,
-                text: `⚠️ 未找到名为 "${routeInfo.rawTarget}" 的 Bot。\n当前可用：${available}`,
-                contextToken: msg.context_token,
-                fetchFn: this.fetchFn
-              })
-              continue
-            }
-            this.store.saveConfig({ defaultBot: resolved })
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text:
-                cfg.routingMode === 'unified'
-                  ? `✅ 已将默认回答切换为：${resolved}\n所有消息仍统一汇总在 Orca 的 ${entryBot} 主窗口展示。`
-                  : `✅ 已将默认回答切换为：${resolved}（直达子会话模式）。`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'system',
-              botName: resolved,
-              snippet: `通过微信 /use 切换默认回答 Bot -> ${resolved}`,
-              status: 'ok'
-            })
-            this.emit()
-            continue
-          }
-
-          const targetBot = routeInfo.botName || entryBot
-          if (this.bots.length === 0) {
-            const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `⚠️ ${reason}`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: entryBot,
-              snippet: reason.slice(0, 160),
-              status: 'error'
-            })
-            this.emit()
-            continue
-          }
-          const effectiveText = routeInfo.cleanText
-          if (!effectiveText && downloaded.length === 0) {
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `请在 @${targetBot} 后面附上要发送的内容，或发 \`/use ${targetBot}\` 切换默认 Bot。`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            continue
-          }
-
-          const tickets = this.store.getTypingTickets()
-          if (!tickets[fromUserId]) {
-            const cfgResp = await getConfig({
-              baseUrl,
-              token,
-              ilinkUserId: fromUserId,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            }).catch(() => null)
-            if (cfgResp?.typing_ticket) {
-              this.store.setTypingTicket(fromUserId, cfgResp.typing_ticket)
-              tickets[fromUserId] = cfgResp.typing_ticket
-            }
-          }
-          if (tickets[fromUserId]) {
-            this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
-          }
-
-          const isDirectMode = cfg.routingMode === 'direct'
-          const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
-          const timeStr = new Date(msg.create_time_ms || Date.now()).toLocaleString('zh-CN', {
-            timeZone: 'Asia/Shanghai'
-          })
-
-          let lines: string[]
-          if (isDirectEntry) {
-            lines = [
-              `📱 **微信消息**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              ...(downloaded.length > 0
-                ? [
-                    '附件：\n' +
-                      downloaded
-                        .map((d) => `- [${d.kind}] ${d.path}${d.fileName ? ` (${d.fileName})` : ''}`)
-                        .join('\n')
-                  ]
-                : []),
-              '',
-              effectiveText || '（请查看上方附件路径）',
-              '',
-              '---',
-              `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
-            ]
-          } else {
-            const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
-            const fwdBody = [
-              quoteSummary ? `[引用内容] ${quoteSummary}\n` : '',
-              downloaded.length > 0
-                ? `[微信附件路径]\n${downloaded.map((d) => `- ${d.path}`).join('\n')}\n`
-                : '',
-              effectiveText || '请查看上方附件并回答。'
-            ]
-              .filter(Boolean)
-              .join('\n')
-            this.store.ensureDirs()
-            fs.writeFileSync(fwdFile, fwdBody, { encoding: 'utf-8', mode: 0o600 })
-
-            const subjectShort = effectiveText ? `微信: ${effectiveText.slice(0, 32)}` : '微信附件提问'
-            lines = [
-              `📱 **微信指定 @${targetBot}**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              '',
-              effectiveText || '（附件消息）',
-              '',
-              '---',
-              '**转发与回传步骤**：',
-              `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
-              `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
-              `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
-              `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
-            ]
-          }
-
-          const msgFile = this.store.filePath(`inbound-prompt-${Date.now()}.txt`)
-          this.store.ensureDirs()
-          fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
-          try {
-            const { requestId } = this.dispatchToOrca({
-              targetBot,
-              entryBot,
-              bodyFilePath: msgFile,
-              routingMode: cfg.routingMode,
-              subject: effectiveText
-                ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
-                : '微信附件消息'
-            })
-            if (requestId) {
-              this.trackPendingReq(requestId, {
-                botName: targetBot,
-                explicit: routeInfo.explicit,
-                fromUserId,
-                createdAt: Date.now()
-              })
-            }
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: (effectiveText || `[${downloaded.length} 个附件]`).slice(0, 80),
-              status: 'ok'
-            })
-            this.emit()
-          } catch (err) {
-            const reason = describeOrcaFailure(err, { bot: targetBot })
-            const logPath = this.writeErrorLog('dispatch', err, {
-              targetBot,
-              entryBot,
-              routingMode: cfg.routingMode,
-              fromUserId
-            })
-            this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
-            await this.stopTypingNow(baseUrl, token, fromUserId)
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: `投递失败(${targetBot}): ${reason}`.slice(0, 160),
-              status: 'error'
-            })
-            this.emit()
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            }).catch(() => {})
-          } finally {
-            try {
-              fs.unlinkSync(msgFile)
-            } catch {}
-          }
+          await this.handleInboundMessage(account, msg, fromUserId)
         }
         if (nextUpdatesBuf !== null) {
           getUpdatesBuf = nextUpdatesBuf
@@ -1659,6 +1438,322 @@ export class WeixinBridgeService {
         await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal)
         if (consecutiveFailures >= 3) consecutiveFailures = 0
       }
+    }
+  }
+
+  private async handleInboundMessage(
+    account: AccountRecord,
+    msg: WeixinMessage,
+    fromUserId: string
+  ): Promise<void> {
+    const { text, rawText, quoteSummary, mediaItems } = extractMessageContent(msg)
+    if (!rawText && !quoteSummary && !mediaItems.length) return
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
+    const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL
+    const token = account.botToken
+    const history: Omit<HistoryEntry, 'id'> = {
+      timestamp: msg.create_time_ms || Date.now(), direction: 'inbound', botName: 'WeChat',
+      text: rawText, quote: quoteSummary || undefined, attachments: [], status: 'ok'
+    }
+    try {
+      const downloaded: DownloadedMedia[] = []
+      for (const mItem of mediaItems) {
+        const kind = mItem.type === MessageItemType.IMAGE ? 'image' :
+          mItem.type === MessageItemType.VIDEO ? 'video' : 'file'
+        const fileName = mItem.file_item?.file_name || mItem.image_item?.file_name || mItem.video_item?.file_name
+        const size = Number(mItem.file_item?.len ?? mItem.image_item?.mid_size ?? mItem.video_item?.video_size)
+        const attachment: HistoryAttachment = {
+          kind, fileName, size: Number.isSafeInteger(size) && size >= 0 ? size : undefined
+        }
+        history.attachments.push(attachment)
+        try {
+          const dl = await downloadInboundMedia(
+            mItem,
+            this.store.inboundDir,
+            cdnBaseUrl,
+            this.fetchFn
+          )
+          if (dl) {
+            downloaded.push(dl)
+            attachment.path = path.resolve(dl.path)
+            attachment.fileName ||= dl.fileName || path.basename(dl.path)
+            Object.assign(attachment, await attachmentFileMetadata(attachment.path))
+          } else {
+            attachment.error = '微信未提供可下载的附件'
+          }
+        } catch (err) {
+          attachment.error = err instanceof Error ? err.message : String(err)
+          this.log(`Media download failed: ${String(err)}`)
+        }
+        if (attachment.error) {
+          history.status = 'error'
+          history.error = '部分或全部附件下载失败'
+        }
+      }
+
+      if (!text && downloaded.length === 0) {
+        const cfg = this.store.getConfig()
+        history.botName = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
+        history.status = 'error'
+        history.error ??= '未提供可投递的正文或附件'
+        return
+      }
+
+      this.refreshBots()
+      const cfg = this.store.getConfig()
+      const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
+      const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
+      const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
+
+      if (routeInfo.kind === 'list_agents') {
+        history.botName = 'Command'
+        const reply = formatAgentsListReply({
+          routingMode: cfg.routingMode,
+          entryBot,
+          defaultBot,
+          bots: this.bots
+        })
+        await this.sendLoggedText({
+          baseUrl,
+          token,
+          to: fromUserId,
+          text: reply,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }, history.botName)
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'outbound',
+          botName: 'Command',
+          snippet: '/agents -> 已返回可用 Bot 列表',
+          status: 'ok'
+        })
+        this.emit()
+        return
+      }
+
+      if (routeInfo.kind === 'switch_agent') {
+        history.botName = 'Command'
+        const resolved = resolveBotName(routeInfo.rawTarget, this.bots)
+        if (!resolved) {
+          history.status = 'error'
+          history.error = '未找到指定的 Bot'
+          const available = this.bots.map((b) => b.name).join('、') || entryBot
+          await this.sendLoggedText({
+            baseUrl,
+            token,
+            to: fromUserId,
+            text: `⚠️ 未找到名为 "${routeInfo.rawTarget}" 的 Bot。\n当前可用：${available}`,
+            contextToken: msg.context_token,
+            fetchFn: this.fetchFn
+          }, history.botName)
+          return
+        }
+        history.botName = resolved
+        this.store.saveConfig({ defaultBot: resolved })
+        await this.sendLoggedText({
+          baseUrl,
+          token,
+          to: fromUserId,
+          text:
+            cfg.routingMode === 'unified'
+              ? `✅ 已将默认回答切换为：${resolved}\n所有消息仍统一汇总在 Orca 的 ${entryBot} 主窗口展示。`
+              : `✅ 已将默认回答切换为：${resolved}（直达子会话模式）。`,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }, history.botName)
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'system',
+          botName: resolved,
+          snippet: `通过微信 /use 切换默认回答 Bot -> ${resolved}`,
+          status: 'ok'
+        })
+        this.emit()
+        return
+      }
+
+      const targetBot = routeInfo.botName || entryBot
+      history.botName = targetBot
+      if (this.bots.length === 0) {
+        history.status = 'error'
+        const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
+        history.error = reason
+        await this.sendLoggedText({
+          baseUrl,
+          token,
+          to: fromUserId,
+          text: `⚠️ ${reason}`,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }, history.botName)
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'inbound',
+          botName: entryBot,
+          snippet: reason.slice(0, 160),
+          status: 'error'
+        })
+        this.emit()
+        return
+      }
+      const effectiveText = routeInfo.cleanText
+      if (!effectiveText && downloaded.length === 0) {
+        history.status = 'error'
+        history.error = '未提供要发送给 Bot 的正文或附件'
+        await this.sendLoggedText({
+          baseUrl,
+          token,
+          to: fromUserId,
+          text: `请在 @${targetBot} 后面附上要发送的内容，或发 \`/use ${targetBot}\` 切换默认 Bot。`,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }, history.botName)
+        return
+      }
+
+      const tickets = this.store.getTypingTickets()
+      if (!tickets[fromUserId]) {
+        const cfgResp = await getConfig({
+          baseUrl,
+          token,
+          ilinkUserId: fromUserId,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }).catch(() => null)
+        if (cfgResp?.typing_ticket) {
+          this.store.setTypingTicket(fromUserId, cfgResp.typing_ticket)
+          tickets[fromUserId] = cfgResp.typing_ticket
+        }
+      }
+      if (tickets[fromUserId]) {
+        this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
+      }
+
+      const isDirectMode = cfg.routingMode === 'direct'
+      const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
+      const timeStr = new Date(msg.create_time_ms || Date.now()).toLocaleString('zh-CN', {
+        timeZone: 'Asia/Shanghai'
+      })
+
+      let lines: string[]
+      if (isDirectEntry) {
+        lines = [
+          `📱 **微信消息**（${timeStr}）`,
+          ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
+          ...(downloaded.length > 0
+            ? [
+                '附件：\n' +
+                  downloaded
+                    .map((d) => `- [${d.kind}] ${d.path}${d.fileName ? ` (${d.fileName})` : ''}`)
+                    .join('\n')
+              ]
+            : []),
+          '',
+          effectiveText || '（请查看上方附件路径）',
+          '',
+          '---',
+          `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --bot "${targetBot}" --history-req <本消息id> --text-file <文件> --file <附件路径>\`。_`
+        ]
+      } else {
+        const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
+        const fwdBody = [
+          quoteSummary ? `[引用内容] ${quoteSummary}\n` : '',
+          downloaded.length > 0
+            ? `[微信附件路径]\n${downloaded.map((d) => `- ${d.path}`).join('\n')}\n`
+            : '',
+          effectiveText || '请查看上方附件并回答。'
+        ]
+          .filter(Boolean)
+          .join('\n')
+        this.store.ensureDirs()
+        fs.writeFileSync(fwdFile, fwdBody, { encoding: 'utf-8', mode: 0o600 })
+
+        const subjectShort = effectiveText ? `微信: ${effectiveText.slice(0, 32)}` : '微信附件提问'
+        lines = [
+          `📱 **微信指定 @${targetBot}**（${timeStr}）`,
+          ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
+          '',
+          effectiveText || '（附件消息）',
+          '',
+          '---',
+          '**转发与回传步骤**：',
+          `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
+          `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
+          `   记下本消息 ID，作为后续回传的原始微信请求 ID。然后使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
+          `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --bot "${targetBot}" --history-req <原始微信请求ID> --text-file <临时文件>\` 发回主人微信。`
+        ]
+      }
+
+      const msgFile = this.store.filePath(`inbound-prompt-${Date.now()}.txt`)
+      this.store.ensureDirs()
+      fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
+      try {
+        const { requestId } = this.dispatchToOrca({
+          targetBot,
+          entryBot,
+          bodyFilePath: msgFile,
+          routingMode: cfg.routingMode,
+          subject: effectiveText
+            ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
+            : '微信附件消息'
+        })
+        if (requestId) {
+          history.requestId = requestId
+          this.trackPendingReq(requestId, {
+            botName: targetBot,
+            explicit: routeInfo.explicit,
+            fromUserId,
+            createdAt: Date.now()
+          })
+        }
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'inbound',
+          botName: targetBot,
+          snippet: (effectiveText || `[${downloaded.length} 个附件]`).slice(0, 80),
+          status: 'ok'
+        })
+        this.emit()
+      } catch (err) {
+        const reason = describeOrcaFailure(err, { bot: targetBot })
+        history.status = 'error'
+        history.error = reason
+        const logPath = this.writeErrorLog('dispatch', err, {
+          targetBot,
+          entryBot,
+          routingMode: cfg.routingMode,
+          fromUserId
+        })
+        this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
+        await this.stopTypingNow(baseUrl, token, fromUserId)
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'inbound',
+          botName: targetBot,
+          snippet: `投递失败(${targetBot}): ${reason}`.slice(0, 160),
+          status: 'error'
+        })
+        this.emit()
+        await this.sendLoggedText({
+          baseUrl,
+          token,
+          to: fromUserId,
+          text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
+          contextToken: msg.context_token,
+          fetchFn: this.fetchFn
+        }, history.botName).catch(() => {})
+      } finally {
+        try {
+          fs.unlinkSync(msgFile)
+        } catch {}
+      }
+    } catch (err) {
+      history.status = 'error'
+      history.error = err instanceof Error ? err.message : String(err)
+      throw err
+    } finally {
+      await appendHistory(this.store.dir, history)
     }
   }
 
@@ -1778,14 +1873,14 @@ export class WeixinBridgeService {
           Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
         const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
 
-        await sendText({
+        await this.sendLoggedText({
           baseUrl,
           token,
           to: toUserId,
           text: finalReply,
           contextToken,
           fetchFn: this.fetchFn
-        })
+        }, label || entryBot, reqId)
         await this.stopTypingNow(baseUrl, token, toUserId)
         if (reqId) {
           this.store.markDeliveredReq(reqId)
@@ -1839,14 +1934,14 @@ export class WeixinBridgeService {
           `请稍后重试，或发送 /bots、/use <其他Bot> 切换备用机器人。`
 
         await this.stopTypingNow(baseUrl, token, toUserId)
-        await sendText({
+        await this.sendLoggedText({
           baseUrl,
           token,
           to: toUserId,
           text: alertText,
           contextToken,
           fetchFn: this.fetchFn
-        })
+        }, label, item.reqId)
         this.store.markDeliveredReq(item.reqId)
         this.pendingReqs.delete(item.reqId)
         this.fallbackSeenAt.delete(item.reqId)

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { appendHistory } from '../bin/history.cjs'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { FetchLike } from './ilink'
 import * as main from './worker'
@@ -156,11 +157,21 @@ test('worker answers snapshot, config updates, QR generation with verify code, a
     const cleared = await worker.request('weixin.activity.clear')
     assert.equal(cleared.activity.length, 0)
 
+    assert.equal(await appendHistory(stateDir, {
+      timestamp: Date.now(), direction: 'outbound', botName: 'Codex', text: '历史记录',
+      attachments: [], status: 'ok'
+    }), true)
+    const history = await worker.request('weixin.history.page', { botName: 'Codex' })
+    assert.equal(history.entries.length, 1)
+    const body = await worker.request('weixin.history.text', { ...history.entries[0].position, offset: 0 })
+    assert.equal(body.text, '历史记录')
+
     // Logout removes local account credentials
     const loggedOut = await worker.request('weixin.account.logout')
     assert.equal(loggedOut.bound, false)
     assert.equal(loggedOut.connectionState, 'unbound')
     assert.equal(fs.existsSync(path.join(stateDir, 'account.json')), false)
+    assert.equal((await worker.request('weixin.history.page', {})).entries[0].text, '历史记录')
 
     assert.deepEqual(worker.refusals, [])
   } finally {

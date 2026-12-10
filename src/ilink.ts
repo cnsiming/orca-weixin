@@ -64,9 +64,9 @@ export interface WeixinMessageItem {
   msg_id?: string
   text_item?: { text?: string }
   voice_item?: { text?: string }
-  image_item?: { media?: MediaRef; aeskey?: string; mid_size?: number }
+  image_item?: { media?: MediaRef; aeskey?: string; mid_size?: number; file_name?: string }
   file_item?: { media?: MediaRef; file_name?: string; len?: string }
-  video_item?: { media?: MediaRef; video_size?: number }
+  video_item?: { media?: MediaRef; video_size?: number; file_name?: string }
   ref_msg?: {
     title?: string
     message_item?: { text_item?: { text?: string } }
@@ -126,6 +126,7 @@ export interface DownloadedMedia {
 
 export interface ExtractedMessageContent {
   text: string
+  rawText: string
   quoteSummary: string
   mediaItems: WeixinMessageItem[]
 }
@@ -713,6 +714,7 @@ function guessImageExt(buf: Buffer): string {
   if (buf[0] === 0x89 && buf[1] === 0x50) return '.png'
   if (buf[0] === 0xff && buf[1] === 0xd8) return '.jpg'
   if (buf[0] === 0x47 && buf[1] === 0x49) return '.gif'
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp'
   if (buf.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp'
   return '.jpg'
 }
@@ -726,8 +728,8 @@ export async function downloadInboundMedia(
   await fsp.mkdir(inboundDir, { recursive: true, mode: 0o700 })
   const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
 
-  if (item.type === MessageItemType.IMAGE && item.image_item?.media) {
-    const img = item.image_item
+  const img = item.image_item
+  if (item.type === MessageItemType.IMAGE && img?.media) {
     const url =
       img.media.full_url ||
       (img.media.encrypt_query_param
@@ -748,8 +750,8 @@ export async function downloadInboundMedia(
     return { kind: 'image', path: outPath }
   }
 
-  if (item.type === MessageItemType.FILE && item.file_item?.media) {
-    const f = item.file_item
+  const f = item.file_item
+  if (item.type === MessageItemType.FILE && f?.media) {
     const url =
       f.media.full_url ||
       (f.media.encrypt_query_param
@@ -765,8 +767,8 @@ export async function downloadInboundMedia(
     return { kind: 'file', path: outPath, fileName: f.file_name }
   }
 
-  if (item.type === MessageItemType.VIDEO && item.video_item?.media) {
-    const v = item.video_item
+  const v = item.video_item
+  if (item.type === MessageItemType.VIDEO && v?.media) {
     const url =
       v.media.full_url ||
       (v.media.encrypt_query_param
@@ -815,5 +817,6 @@ export function extractMessageContent(msg: WeixinMessage): ExtractedMessageConte
     }
   }
 
-  return { text: texts.join('\n').trim(), quoteSummary, mediaItems }
+  const rawText = texts.join('\n')
+  return { text: rawText.trim(), rawText, quoteSummary, mediaItems }
 }

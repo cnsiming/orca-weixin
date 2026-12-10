@@ -2,7 +2,7 @@
 
 > **Windows 兼容修复分支声明（Fork of [Lukechu88/orca-weixin](https://github.com/Lukechu88/orca-weixin) `v1.0.1`）**
 >
-> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，保留全部原有功能与协议实现，**仅针对 Windows 桌面端 Orca 做了以下兼容修复（v1.0.5）**：
+> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，以下是截至 `v1.0.5` 的 Windows 桌面端 Orca 兼容修复：
 > 1. **修复 Windows 下无法识别本地 Orca Bot 的问题**（`src/bridge.ts`）：`resolveOrcaBin()` 增加 Windows 探测逻辑，优先从当前 Electron 宿主目录自动定位 `resources\bin\orca.exe`（以及 `%LOCALAPPDATA%\Programs\Orca` / `Program Files\Orca`），避免裸命令 `orca` 误命中 `Orca.exe` 报 `Cannot find module '.../Orca/bot'`。
 > 2. **修复 Windows 下 `PATH` 拼接分隔符问题**（`src/bridge.ts`）：`buildOrcaEnv()` 在 Windows 下使用 `;` 并正确更新大小写不敏感的 `Path` 键，不再用 POSIX `:` 破坏原 `Path`。
 > 3. **修复自动创建桥接终端的跨平台保活命令**（`src/bridge.ts`）：Windows 下将 `BRIDGE_TERMINAL_COMMAND` 从 POSIX `while :; do sleep 3600; done` 替换为无 `$` 变量展开风险的 PowerShell 保活循环 `while (1) { Start-Sleep -Seconds 3600 }`（同时兼容 PowerShell 与 cmd）。
@@ -35,6 +35,7 @@
   - 长文本智能分段发送、引用消息（`ref_msg`）与语音转文字（`voice_item.text`）提取
   - AES-128-ECB CDN 加密媒体双向传输（图片、视频、文件附件）
 - **独立 CLI 助手 + Agent Skill**：内置零依赖 `bin/orca-weixin.mjs` 与 `skills/orca-weixin/SKILL.md`，Orca Bot 可随时向主人微信推送图片、PDF、压缩包或进度消息。
+- **本地聊天记录**：按月保存完整收发正文、附件信息和处理结果，面板可按月份、日期、Bot 和关键词分页查看。
 - **隐私与安全模型**：
   - 本地直连腾讯官方 `https://ilinkai.weixin.qq.com`，**零第三方中转服务器**
   - 严格锁定 `allowFrom` 为扫码绑定时的微信主人 `ilink_user_id`，自动拒收其他陌生账号消息
@@ -115,6 +116,18 @@ node <pluginDir>/bin/orca-weixin.mjs status
 
 配套的 Agent 技能文档位于 [`skills/orca-weixin/SKILL.md`](skills/orca-weixin/SKILL.md)。
 
+### 聊天记录
+
+从 WeChat ClawBot 面板顶部打开 **聊天记录**。右侧是微信主人发出的消息，左侧是 Bot 或桥接命令的回复。选择月份及日期后可按 Bot 全名和关键词查询，关键词也匹配完整正文和附件名称。列表每页最多显示 20 条，长正文可展开分段阅读。发送成功表示 iLink 已接受该次发送。
+
+记录保存在 `~/.orca-weixin/history/YYYY-MM.jsonl`。设置 `ORCA_WEIXIN_STATE_DIR` 时使用该目录下的 `history/`。日期和月度文件按北京时间划分，每次收发尝试写入一条 JSON 记录，附件保存本地路径或元数据。记录会在退出绑定或清空最近桥接动态后保留，历史从启用此功能后开始积累。
+
+POSIX 系统上，历史目录使用 `0700`，月度文件使用 `0600`。Windows 通过 NTFS ACL 管理访问权限，文件继承所在目录的权限，Node 的 POSIX 模式位无法设置 Windows 的用户访问规则。历史写入失败时，桥接仍处理原有的微信收发。
+
+主动发送可使用 `--bot <名称>` 标明来源。跨 Bot 回传可同时传入 `--history-req <原始微信请求ID>`，该参数只关联聊天记录。原有 `--req` 还会影响自动回传去重。
+
+附件卡片显示原始文件名（微信有提供时）、类型、已知大小和完整路径。文件移动或删除后仍可复制原路径。当前 Orca 原生图片组件可预览 PNG、JPEG 和 WebP，点击 **查看大图** 可在面板中展开。预览使用原始字节，并受面板大小限制。GIF 和 BMP 可在卡片中查看文件信息和复制路径。视频、音频和普通文件通过路径定位。Windows 使用系统剪贴板工具复制路径，其他系统需有可用的桌面剪贴板工具。
+
 ---
 
 ## English Guide
@@ -162,6 +175,17 @@ orca plugin install https://github.com/Lukechu88/orca-weixin --approve
 orca plugin validate .
 orca plugin test .
 orca plugin check .
+```
+
+For isolated tests, point `ORCA_WEIXIN_STATE_DIR` at a new temporary directory. On Windows, for example:
+
+```powershell
+$weixinTestDir = Join-Path ([System.IO.Path]::GetTempPath()) ('weixin-test-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $weixinTestDir | Out-Null
+$env:ORCA_WEIXIN_STATE_DIR = $weixinTestDir
+node --test src/history-write.test.mjs
+orca plugin validate .
+orca plugin test .
 ```
 
 ### 📄 License

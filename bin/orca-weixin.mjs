@@ -5,7 +5,7 @@
  * using the shared ~/.orca-weixin/ state directory.
  *
  * Usage:
- *   node bin/orca-weixin.mjs send --text-file /tmp/reply.txt [--file /path/to/img.png] [--to <userId>] [--req <reqId>]
+ *   node bin/orca-weixin.mjs send --text-file /tmp/reply.txt [--file /path/to/img.png] [--to <userId>] [--bot <name>] [--req <reqId> | --history-req <reqId>]
  *   node bin/orca-weixin.mjs send --text "Hello from Orca" [--file /path/to/doc.pdf]
  *   node bin/orca-weixin.mjs status
  *   node bin/orca-weixin.mjs logout
@@ -15,6 +15,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { appendHistory, attachmentFileMetadata } from "./history.cjs";
 
 const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -182,6 +183,13 @@ async function sendItem(baseUrl, token, to, item, contextToken) {
   return { clientId, serverMessageId: resp.message_id };
 }
 
+function getUploadMediaType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext)) return UploadMediaType.IMAGE;
+  if ([".mp4", ".mov", ".m4v"].includes(ext)) return UploadMediaType.VIDEO;
+  return UploadMediaType.FILE;
+}
+
 async function sendMedia(baseUrl, cdnBaseUrl, token, to, filePath, contextToken) {
   const plaintext = await fsp.readFile(filePath);
   const rawsize = plaintext.length;
@@ -191,12 +199,7 @@ async function sendMedia(baseUrl, cdnBaseUrl, token, to, filePath, contextToken)
   const aeskey = crypto.randomBytes(16);
   const aeskeyHex = aeskey.toString("hex");
 
-  const ext = path.extname(filePath).toLowerCase();
-  const mediaType = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext)
-    ? UploadMediaType.IMAGE
-    : [".mp4", ".mov", ".m4v"].includes(ext)
-      ? UploadMediaType.VIDEO
-      : UploadMediaType.FILE;
+  const mediaType = getUploadMediaType(filePath);
 
   const uploadResp = JSON.parse(
     await apiPost(
@@ -266,15 +269,11 @@ function appendActivity(entry) {
 }
 
 async function cmdSend(args) {
-  const account = readJson(ACCOUNT_FILE, null);
-  if (!account?.botToken) {
-    throw new Error(`WeChat ClawBot not logged in (missing ${ACCOUNT_FILE}). Open the WeChat ClawBot panel in Orca to scan QR first.`);
-  }
-
   let to = "";
   let text = "";
   let textFile = "";
   let reqId = "";
+  let historyReqId = "";
   let botLabel = "CLI";
   const files = [];
 
@@ -284,62 +283,93 @@ async function cmdSend(args) {
     else if (a === "--text") text = args[++i] || "";
     else if (a === "--text-file") textFile = args[++i] || "";
     else if (a === "--req") reqId = args[++i] || "";
+    else if (a === "--history-req") historyReqId = args[++i] || "";
     else if (a === "--bot") botLabel = args[++i] || "CLI";
     else if (a === "--file") files.push(args[++i] || "");
   }
 
-  if (textFile) text = fs.readFileSync(textFile, "utf-8");
+  const history = {
+    timestamp: Date.now(),
+    direction: "outbound",
+    botName: botLabel,
+    text,
+    attachments: files.filter(Boolean).map((fp) => ({
+      kind: { [UploadMediaType.IMAGE]: "image", [UploadMediaType.VIDEO]: "video", [UploadMediaType.FILE]: "file" }[getUploadMediaType(fp)],
+      fileName: path.basename(fp),
+      path: path.resolve(fp),
+    })),
+    status: "ok",
+    requestId: reqId || historyReqId || undefined,
+  };
+  try {
+    await Promise.all(history.attachments.map(async (attachment) => {
+      Object.assign(attachment, await attachmentFileMetadata(attachment.path));
+    }));
+    if (textFile) text = fs.readFileSync(textFile, "utf-8");
+    history.text = text;
 
-  const contextTokens = readJson(CONTEXT_TOKENS_FILE, {});
-  if (!to) to = account.ownerUserId || Object.keys(contextTokens)[0] || "";
-  if (!to) throw new Error("Recipient --to missing and no ownerUserId stored yet.");
-
-  if (reqId) {
-    const delivered = readJson(DELIVERED_REQS_FILE, {});
-    delivered[reqId] = Date.now();
-    writeJsonSecure(DELIVERED_REQS_FILE, delivered);
-    const pending = readJson(PENDING_REQS_FILE, {});
-    if (pending && reqId in pending) {
-      delete pending[reqId];
-      writeJsonSecure(PENDING_REQS_FILE, pending);
+    const account = readJson(ACCOUNT_FILE, null);
+    if (!account?.botToken) {
+      throw new Error(`WeChat ClawBot not logged in (missing ${ACCOUNT_FILE}). Open the WeChat ClawBot panel in Orca to scan QR first.`);
     }
-  }
 
-  const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
-  const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
-  const contextToken = contextTokens[to];
+    const contextTokens = readJson(CONTEXT_TOKENS_FILE, {});
+    if (!to) to = account.ownerUserId || Object.keys(contextTokens)[0] || "";
+    if (!to) throw new Error("Recipient --to missing and no ownerUserId stored yet.");
 
-  if (text.trim()) {
-    for (const chunk of splitLongText(text.trim())) {
-      if (!chunk) continue;
-      await sendItem(
+    if (reqId) {
+      const delivered = readJson(DELIVERED_REQS_FILE, {});
+      delivered[reqId] = Date.now();
+      writeJsonSecure(DELIVERED_REQS_FILE, delivered);
+      const pending = readJson(PENDING_REQS_FILE, {});
+      if (pending && reqId in pending) {
+        delete pending[reqId];
+        writeJsonSecure(PENDING_REQS_FILE, pending);
+      }
+    }
+
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
+    const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
+    const contextToken = contextTokens[to];
+
+    if (text.trim()) {
+      for (const chunk of splitLongText(text.trim())) {
+        if (!chunk) continue;
+        await sendItem(
+          baseUrl,
+          account.botToken,
+          to,
+          { type: MessageItemType.TEXT, text_item: { text: chunk } },
+          contextToken,
+        );
+      }
+    }
+
+    for (const fp of files) {
+      if (!fp) continue;
+      await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
+    }
+
+    const typingTickets = readJson(TYPING_TICKETS_FILE, {});
+    if (typingTickets[to]) {
+      await apiPost(
         baseUrl,
+        "ilink/bot/sendtyping",
+        {
+          ilink_user_id: to,
+          typing_ticket: typingTickets[to],
+          status: TypingStatus.CANCEL,
+          base_info: buildBaseInfo(),
+        },
         account.botToken,
-        to,
-        { type: MessageItemType.TEXT, text_item: { text: chunk } },
-        contextToken,
-      );
+      ).catch(() => {});
     }
-  }
-
-  for (const fp of files) {
-    if (!fp) continue;
-    await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
-  }
-
-  const typingTickets = readJson(TYPING_TICKETS_FILE, {});
-  if (typingTickets[to]) {
-    await apiPost(
-      baseUrl,
-      "ilink/bot/sendtyping",
-      {
-        ilink_user_id: to,
-        typing_ticket: typingTickets[to],
-        status: TypingStatus.CANCEL,
-        base_info: buildBaseInfo(),
-      },
-      account.botToken,
-    ).catch(() => {});
+  } catch (err) {
+    history.status = "error";
+    history.error = err?.message || String(err);
+    throw err;
+  } finally {
+    await appendHistory(STATE_DIR, history);
   }
 
   appendActivity({
@@ -431,7 +461,7 @@ function printHelp() {
   console.log(`orca-weixin CLI helper (state dir: ${STATE_DIR})
 
 Usage:
-  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--req <reqId>]
+  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--bot <name>] [--req <reqId> | --history-req <reqId>]
   node bin/orca-weixin.mjs send --text "<message>" [--file <attachment>]...
   node bin/orca-weixin.mjs status
   node bin/orca-weixin.mjs pending

@@ -33,12 +33,14 @@ import {
   type Tone
 } from 'orca'
 import type { ActivityEntry, ConnectionState, RoutingMode, WeixinSnapshot } from './protocol'
+import { HistoryPanel, openHistory } from './history-panel'
 
 const snapshotAtom = atom<WeixinSnapshot | null>(null)
 const busyActionAtom = atom<string | null>(null)
 const panelErrorAtom = atom<string | null>(null)
 const verifyCodeAtom = atom('verifyCode', '')
 const confirmLogoutAtom = atom('confirmLogout', false)
+const showHistoryAtom = atom(false)
 
 async function runAction(
   actionName: string,
@@ -158,11 +160,14 @@ export function setup(ctx: PanelContext): void {
 }
 
 export default function Panel() {
+  const showHistory = read(showHistoryAtom)
   const snap = read(snapshotAtom)
   const busy = read(busyActionAtom)
   const panelError = read(panelErrorAtom)
   const verifyCode = read(verifyCodeAtom)
   const confirmingLogout = read(confirmLogoutAtom)
+
+  if (showHistory) return <HistoryPanel onClose={() => set(showHistoryAtom, false)} />
 
   if (!snap) {
     return (
@@ -272,7 +277,13 @@ export default function Panel() {
             直连官方腾讯 iLink 协议 · 无云端中转
           </Text>
         </Stack>
-        <Badge tone={badge.tone}>{badge.label}</Badge>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={badge.tone}>{badge.label}</Badge>
+          <Button variant="ghost" size="sm" icon="file-text" onPress={() => {
+            set(showHistoryAtom, true)
+            return openHistory()
+          }}>聊天记录</Button>
+        </Row>
       </Row>
 
       {(panelError || snap.lastError) && (

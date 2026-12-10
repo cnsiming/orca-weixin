@@ -2,6 +2,7 @@ node_modules/
 .orca/
 state/
 assets/qr-live-*.png
+assets/weixin-history-preview-*/
 *.log
 *.tmp-*
 .DS_Store
