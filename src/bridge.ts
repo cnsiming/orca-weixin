@@ -142,6 +142,7 @@ export interface WeixinBridgeOptions {
   stateDir?: string
   assetsDir?: string
   cliPath?: string
+  fallbackGraceMs?: number
   fetchFn?: FetchLike
   runOrca?: RunOrcaFn
   onStateChange?: (snapshot: WeixinSnapshot) => void
@@ -309,7 +310,9 @@ export class WeixinBridgeService {
   private updatesTask: Promise<void> | null = null
   private forwarderTask: Promise<void> | null = null
   private stopPromise: Promise<WeixinSnapshot> | null = null
+  private readonly fallbackGraceMs: number
   private pendingReqs = new Map<string, PendingReqMeta>()
+  private fallbackSeenAt = new Map<string, number>()
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
   private terminalsLoaded = false
@@ -320,6 +323,7 @@ export class WeixinBridgeService {
     this.store = new StateStore(opts.stateDir)
     this.assetsDir = opts.assetsDir ?? DEFAULT_ASSETS_DIR
     this.cliPath = opts.cliPath ?? DEFAULT_CLI_PATH
+    this.fallbackGraceMs = opts.fallbackGraceMs ?? 4_000
     this.fetchFn = opts.fetchFn ?? fetch
     this.runOrca = opts.runOrca ?? defaultRunOrca
     this.onStateChange = opts.onStateChange
@@ -1150,14 +1154,16 @@ export class WeixinBridgeService {
       const chats = parsed?.result?.chats ?? parsed?.chats
       if (Array.isArray(chats)) {
         const matching = chats
-          .filter(
-            (c) =>
-              c &&
-              typeof c.id === 'string' &&
-              c.id.trim() !== '' &&
-              c.closed !== true &&
-              String(c.title ?? '') === DIRECT_SUBCHAT_TITLE
-          )
+          .filter((c) => {
+            if (!c || typeof c.id !== 'string' || c.id.trim() === '') return false
+            if (c.closed === true || c.home === true) return false
+            const title = String(c.title ?? '').trim()
+            return (
+              title === DIRECT_SUBCHAT_TITLE ||
+              title.endsWith(`: ${DIRECT_SUBCHAT_TITLE}`) ||
+              title.endsWith(`：${DIRECT_SUBCHAT_TITLE}`)
+            )
+          })
           .sort((a, b) => Number(b.lastActivityAt ?? 0) - Number(a.lastActivityAt ?? 0))
         if (matching.length > 0) {
           return { chatArg: String(matching[0].id), isNew: false }
@@ -1631,39 +1637,71 @@ export class WeixinBridgeService {
       const messages =
         parsed?.result?.messages || parsed?.result?.delivery?.messages || parsed?.messages || []
 
-      for (const m of messages) {
-        let payloadObj: {
-          requestId?: string
-          botAnswer?: { from?: string }
-          botRequest?: unknown
-        } | null = null
-        if (typeof m.payload === 'string') {
+      const parsePayload = (
+        rawPayload: unknown
+      ): { requestId?: string; botAnswer?: { from?: string }; botRequest?: unknown } | null => {
+        if (typeof rawPayload === 'string') {
           try {
-            payloadObj = JSON.parse(m.payload) as {
+            return JSON.parse(rawPayload) as {
               requestId?: string
               botAnswer?: { from?: string }
               botRequest?: unknown
             }
-          } catch {}
-        } else if (m.payload && typeof m.payload === 'object') {
-          payloadObj = m.payload as {
+          } catch {
+            return null
+          }
+        }
+        if (rawPayload && typeof rawPayload === 'object') {
+          return rawPayload as {
             requestId?: string
             botAnswer?: { from?: string }
             botRequest?: unknown
           }
         }
+        return null
+      }
 
+      // Map bot session handle -> tracked pending requestId from our own outbound questions
+      // (Orca's "ended its turn without..." fallback notices often omit payload.requestId).
+      const sessionToPendingReqId = new Map<string, string>()
+      for (const m of messages) {
         const msgId = String(m.id || '')
+        if (!msgId || !this.pendingReqs.has(msgId)) continue
+        const toSession = String((m as { to?: unknown; to_handle?: unknown }).to || (m as { to_handle?: unknown }).to_handle || '').trim()
+        if (toSession && !sessionToPendingReqId.has(toSession)) {
+          sessionToPendingReqId.set(toSession, msgId)
+        }
+      }
+
+      const fallbackCandidates: Array<{ reqId: string; bodyText: string; fromLabel: string }> = []
+      const answeredReqIds = new Set<string>()
+
+      for (const m of messages) {
+        const payloadObj = parsePayload(m.payload)
+        const msgId = String(m.id || '')
+        const rawFrom = String(
+          (m as { from_handle?: unknown; from?: unknown }).from_handle ||
+            (m as { from?: unknown }).from ||
+            ''
+        ).trim()
         const reqId = payloadObj?.requestId || String(m.thread_id || '')
-        const rawFrom = String((m as { from_handle?: unknown }).from_handle || '')
         const botFrom =
           payloadObj?.botAnswer?.from || (rawFrom.startsWith('bot:') ? rawFrom.slice(4) : '')
         const bodyText = String(m.body || '').trim()
 
         if (!bodyText || bodyText === 'NO_REPLY') continue
-        // Filter out Orca's synthetic fallback notices (old: "ended its turn without a reply",
-        // 1.4.300+: "ended its turn without answering your question, ...").
-        if (/\bended its turn without\b/i.test(bodyText)) continue
+        // Collect Orca's synthetic fallback notices (old: "ended its turn without a reply",
+        // 1.4.300+: "ended its turn without answering your question, ...") so we can notify
+        // the user after a brief grace window if no real answer arrives.
+        if (/\bended its turn without\b/i.test(bodyText)) {
+          const matchedReqId =
+            (reqId && this.pendingReqs.has(reqId) ? reqId : '') ||
+            (rawFrom ? sessionToPendingReqId.get(rawFrom) || '' : '')
+          if (matchedReqId) {
+            fallbackCandidates.push({ reqId: matchedReqId, bodyText, fromLabel: botFrom })
+          }
+          continue
+        }
         if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
 
         // Only relay answers to a question this bridge asked; inbox spans every mailbox.
@@ -1671,9 +1709,11 @@ export class WeixinBridgeService {
         const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
         if (!reqMeta || !answerLike) continue
 
+        answeredReqIds.add(reqId)
         const delivered = this.store.getDeliveredReqs()
         if (reqId && delivered[reqId]) {
           this.untrackPendingReq(reqId)
+          this.fallbackSeenAt.delete(reqId)
           continue
         }
 
@@ -1701,6 +1741,7 @@ export class WeixinBridgeService {
         if (reqId) {
           this.store.markDeliveredReq(reqId)
           this.pendingReqs.delete(reqId)
+          this.fallbackSeenAt.delete(reqId)
         }
         forwarded += 1
         this.store.appendActivity({
@@ -1709,6 +1750,64 @@ export class WeixinBridgeService {
           botName: label || entryBot,
           snippet: bodyText.slice(0, 80),
           status: 'ok'
+        })
+        this.emit()
+      }
+
+      // If a tracked request received only an Orca fallback notice and no real answer within
+      // the grace window, cancel typing and alert the owner on WeChat instead of hanging.
+      const now = Date.now()
+      const seenFallbackThisPass = new Set<string>()
+      for (const item of fallbackCandidates) {
+        if (seenFallbackThisPass.has(item.reqId) || answeredReqIds.has(item.reqId)) continue
+        seenFallbackThisPass.add(item.reqId)
+        const reqMeta = this.pendingReqs.get(item.reqId)
+        if (!reqMeta) continue
+
+        const delivered = this.store.getDeliveredReqs()
+        if (delivered[item.reqId]) {
+          this.untrackPendingReq(item.reqId)
+          this.fallbackSeenAt.delete(item.reqId)
+          continue
+        }
+
+        const firstSeen = this.fallbackSeenAt.get(item.reqId)
+        if (firstSeen === undefined) {
+          this.fallbackSeenAt.set(item.reqId, now)
+          if (this.fallbackGraceMs > 0) continue
+        } else if (now - firstSeen < this.fallbackGraceMs) {
+          continue
+        }
+
+        const latestAccount = this.store.getAccount()
+        const toUserId = reqMeta.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
+        if (!toUserId) continue
+
+        const contextToken = this.store.getContextTokens()[toUserId]
+        const label = item.fromLabel || reqMeta.botName || 'Bot'
+        const alertText =
+          `⚠️ 【${label}】本轮未正常返回（可能是模型限流、执行器初始化异常或网络波动）。\n` +
+          `请稍后重试，或发送 /bots、/use <其他Bot> 切换备用机器人。`
+
+        await this.stopTypingNow(baseUrl, token, toUserId)
+        await sendText({
+          baseUrl,
+          token,
+          to: toUserId,
+          text: alertText,
+          contextToken,
+          fetchFn: this.fetchFn
+        })
+        this.store.markDeliveredReq(item.reqId)
+        this.pendingReqs.delete(item.reqId)
+        this.fallbackSeenAt.delete(item.reqId)
+        forwarded += 1
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'outbound',
+          botName: label,
+          snippet: '本轮未正常返回，已提醒重试或切换 Bot',
+          status: 'error'
         })
         this.emit()
       }

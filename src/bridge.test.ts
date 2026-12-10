@@ -359,7 +359,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
                   { id: 'home-1', title: 'Home', home: true, closed: false, lastActivityAt: 300 },
                   { id: 'closed-sub', title: '微信 ClawBot', home: false, closed: true, lastActivityAt: 500 },
                   { id: 'older-sub', title: '微信 ClawBot', home: false, closed: false, lastActivityAt: 100 },
-                  { id: 'active-sub', title: '微信 ClawBot', home: false, closed: false, lastActivityAt: 200 }
+                  { id: 'active-sub', title: "your owner's agent: 微信 ClawBot", home: false, closed: false, lastActivityAt: 200 }
                 ]
               }
             })
@@ -697,3 +697,107 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
   })
 })
 
+
+test('fallback notice without real answer cancels typing and alerts WeChat after grace window', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-fallback-alert-'))
+    const sentWeixin: string[] = []
+    let polls = 0
+
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      fallbackGraceMs: 20,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: '兔斯基', agent: 'antigravity' }] } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return JSON.stringify({
+            result: {
+              chats: [{ id: 'sub-1', title: "your owner's agent: 微信 ClawBot", home: false, closed: false, lastActivityAt: 100 }]
+            }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          return JSON.stringify({ result: { messageId: 'msg_fail_1' } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({
+            result: {
+              messages: [
+                {
+                  id: 'msg_fail_1',
+                  type: 'question',
+                  from: 'term_bridge',
+                  to: 'orca_session_id:sess_fail_1',
+                  body: '帮我改一下'
+                },
+                {
+                  id: 'msg_fallback_only',
+                  type: 'status',
+                  from: 'orca_session_id:sess_fail_1',
+                  to: 'term_bridge',
+                  body: "兔斯基 ended its turn without answering your question, so do it yourself or tell your owner that 兔斯基 couldn't take it."
+                }
+              ]
+            }
+          })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url, init) {
+        if (String(url).endsWith('/getupdates')) {
+          return Response.json({
+            msgs:
+              polls++ === 0
+                ? [
+                    {
+                      message_id: 'wx-fail-1',
+                      from_user_id: 'owner',
+                      message_type: 1,
+                      context_token: 'ctx-fail-1',
+                      item_list: [{ type: 1, text_item: { text: '帮我改一下' } }]
+                    }
+                  ]
+                : []
+          })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          sentWeixin.push(msg.item_list[0].text_item.text)
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-1',
+        botToken: 'tok-1',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'direct', entryBot: '兔斯基', defaultBot: '兔斯基' })
+      await bridge.start()
+
+      const deadline = Date.now() + 5000
+      while (sentWeixin.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30))
+      }
+
+      assert.equal(sentWeixin.length, 1)
+      assert.match(sentWeixin[0], /兔斯基.*本轮未正常返回/)
+      assert.equal(bridge.getPendingRequests().length, 0)
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
