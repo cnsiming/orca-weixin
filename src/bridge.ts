@@ -48,7 +48,7 @@ const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
 const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
 const BRIDGE_TERMINAL_COMMAND =
   process.platform === 'win32'
-    ? 'powershell.exe -NoLogo -NoProfile -Command "while ($true) { Start-Sleep -Seconds 3600 }"'
+    ? 'powershell.exe -NoLogo -NoProfile -Command "while (1) { Start-Sleep -Seconds 3600 }"'
     : 'while :; do sleep 3600; done'
 
 export interface ResolveOrcaBinOptions {

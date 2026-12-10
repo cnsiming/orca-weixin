@@ -2,10 +2,10 @@
 
 > **Windows 兼容修复分支声明（Fork of [Lukechu88/orca-weixin](https://github.com/Lukechu88/orca-weixin) `v1.0.1`）**
 >
-> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，保留全部原有功能与协议实现，**仅针对 Windows 桌面端 Orca 做了以下兼容修复（v1.0.2）**：
+> 本仓库基于原作者 `Lukechu88` 的 MIT 开源项目 `v1.0.1`（commit `77a9852`）制作，保留全部原有功能与协议实现，**仅针对 Windows 桌面端 Orca 做了以下兼容修复（v1.0.3）**：
 > 1. **修复 Windows 下无法识别本地 Orca Bot 的问题**（`src/bridge.ts`）：`resolveOrcaBin()` 增加 Windows 探测逻辑，优先从当前 Electron 宿主目录自动定位 `resources\bin\orca.exe`（以及 `%LOCALAPPDATA%\Programs\Orca` / `Program Files\Orca`），避免裸命令 `orca` 误命中 `Orca.exe` 报 `Cannot find module '.../Orca/bot'`。
 > 2. **修复 Windows 下 `PATH` 拼接分隔符问题**（`src/bridge.ts`）：`buildOrcaEnv()` 在 Windows 下使用 `;` 并正确更新大小写不敏感的 `Path` 键，不再用 POSIX `:` 破坏原 `Path`。
-> 3. **修复自动创建桥接终端的跨平台保活命令**（`src/bridge.ts`）：Windows 下将 `BRIDGE_TERMINAL_COMMAND` 从 POSIX `while :; do sleep 3600; done` 替换为原生 PowerShell 保活循环。
+> 3. **修复自动创建桥接终端的跨平台保活命令**（`src/bridge.ts`）：Windows 下将 `BRIDGE_TERMINAL_COMMAND` 从 POSIX `while :; do sleep 3600; done` 替换为无 `$` 变量展开风险的 PowerShell 保活循环 `while (1) { Start-Sleep -Seconds 3600 }`（同时兼容 PowerShell 与 cmd）。
 > 4. **补齐 Windows 单元测试与权限断言适配**（`src/bridge.test.ts`、`src/worker.test.ts`）：新增 Windows/macOS 双平台 `resolveOrcaBin` 与 `buildOrcaEnv` 单测，并在 NTFS 环境下兼容 POSIX `chmod` 位校验。
 
 > 直接在 [Orca](https://orca.stably.ai) 右侧栏图形化连接 **微信 ClawBot（官方腾讯 iLink 协议 `ilinkai.weixin.qq.com`）** 到本机所有 Orca Bot —— 无需云端中转服务器，无需配置 OpenClaw 模型，零第三方运行时依赖，纯本地直连。
