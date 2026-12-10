@@ -15,7 +15,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { appendHistory, attachmentFileMetadata } from "./history.cjs";
+import { appendHistory, attachmentFileMetadata, findInboundHistory, historyError } from "./history.cjs";
 
 const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -225,7 +225,7 @@ async function sendMedia(baseUrl, cdnBaseUrl, token, to, filePath, contextToken)
     : uploadResp.upload_param
       ? `${cdnBaseUrl}/upload?encrypted_query_param=${encodeURIComponent(uploadResp.upload_param)}&filekey=${encodeURIComponent(filekey)}`
       : null;
-  if (!cdnUrl) throw new Error(`getUploadUrl returned no URL: ${JSON.stringify(uploadResp)}`);
+  if (!cdnUrl) throw new Error("getUploadUrl returned no URL");
 
   const cipher = crypto.createCipheriv("aes-128-ecb", aeskey, null);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -275,6 +275,8 @@ async function cmdSend(args) {
   let reqId = "";
   let historyReqId = "";
   let botLabel = "CLI";
+  let model = "";
+  let effort = "";
   const files = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -285,6 +287,8 @@ async function cmdSend(args) {
     else if (a === "--req") reqId = args[++i] || "";
     else if (a === "--history-req") historyReqId = args[++i] || "";
     else if (a === "--bot") botLabel = args[++i] || "CLI";
+    else if (a === "--model") model = (args[++i] || "").trim().slice(0, 128);
+    else if (a === "--effort") effort = (args[++i] || "").trim().slice(0, 128);
     else if (a === "--file") files.push(args[++i] || "");
   }
 
@@ -300,7 +304,12 @@ async function cmdSend(args) {
     })),
     status: "ok",
     requestId: reqId || historyReqId || undefined,
+    model: model || undefined,
+    effort: effort || undefined,
   };
+  const pending = history.requestId ? readJson(PENDING_REQS_FILE, {}) : {};
+  const requestMeta = history.requestId && pending && Object.hasOwn(pending, history.requestId)
+    ? pending[history.requestId] : null;
   try {
     await Promise.all(history.attachments.map(async (attachment) => {
       Object.assign(attachment, await attachmentFileMetadata(attachment.path));
@@ -321,8 +330,7 @@ async function cmdSend(args) {
       const delivered = readJson(DELIVERED_REQS_FILE, {});
       delivered[reqId] = Date.now();
       writeJsonSecure(DELIVERED_REQS_FILE, delivered);
-      const pending = readJson(PENDING_REQS_FILE, {});
-      if (pending && reqId in pending) {
+      if (pending && Object.hasOwn(pending, reqId)) {
         delete pending[reqId];
         writeJsonSecure(PENDING_REQS_FILE, pending);
       }
@@ -349,6 +357,7 @@ async function cmdSend(args) {
       if (!fp) continue;
       await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
     }
+    history.timestamp = Date.now();
 
     const typingTickets = readJson(TYPING_TICKETS_FILE, {});
     if (typingTickets[to]) {
@@ -366,10 +375,22 @@ async function cmdSend(args) {
     }
   } catch (err) {
     history.status = "error";
-    history.error = err?.message || String(err);
+    history.error = historyError(err);
     throw err;
   } finally {
-    await appendHistory(STATE_DIR, history);
+    void (async () => {
+      if (history.requestId) {
+        const inbound = requestMeta || await findInboundHistory(STATE_DIR, history.requestId, history.timestamp);
+        const receivedAt = inbound?.createdAt ?? inbound?.receivedAt ?? inbound?.timestamp;
+        if (history.status === "ok" && Number.isSafeInteger(receivedAt) && receivedAt > 0 && receivedAt <= history.timestamp) {
+          history.latencyMs = history.timestamp - receivedAt;
+        }
+        if (typeof inbound?.botName === "string" && inbound.botName.toLowerCase() === botLabel.toLowerCase()) {
+          history.agent = inbound.targetAgent || inbound.agent;
+        }
+      }
+      await appendHistory(STATE_DIR, history);
+    })().catch(() => {});
   }
 
   appendActivity({
@@ -461,7 +482,7 @@ function printHelp() {
   console.log(`orca-weixin CLI helper (state dir: ${STATE_DIR})
 
 Usage:
-  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--bot <name>] [--req <reqId> | --history-req <reqId>]
+  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--bot <name>] [--req <reqId> | --history-req <reqId>] [--model <model>] [--effort <effort>]
   node bin/orca-weixin.mjs send --text "<message>" [--file <attachment>]...
   node bin/orca-weixin.mjs status
   node bin/orca-weixin.mjs pending
@@ -486,5 +507,5 @@ async function main() {
 
 main().catch((err) => {
   console.error(`[orca-weixin] error: ${err?.message || String(err)}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

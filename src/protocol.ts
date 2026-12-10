@@ -32,8 +32,8 @@ export interface HistoryAttachment {
   size?: number
   error?: string
   identity?: { dev: string; ino: string; mtimeNs: string; size: string }
-  availability?: 'present' | 'missing' | 'unavailable'
-  previewPath?: string
+  availability?: 'present' | 'missing' | 'unavailable' | 'remote'
+  canPreview?: boolean
   previewError?: string
 }
 
@@ -48,6 +48,11 @@ export interface HistoryEntry {
   status: 'ok' | 'error'
   error?: string
   requestId?: string
+  receivedAt?: number
+  agent?: string
+  model?: string
+  effort?: string
+  latencyMs?: number
 }
 
 export interface HistoryQuery {
@@ -55,6 +60,7 @@ export interface HistoryQuery {
   day?: string
   keyword?: string
   botName?: string
+  model?: string
   before?: number
 }
 
@@ -63,6 +69,17 @@ export interface HistoryPosition {
   id: string
   start: number
   end: number
+}
+
+export interface HistoryAttachmentLocator extends HistoryPosition {
+  index: number
+}
+
+export interface HistoryImageChunk {
+  mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | 'image/bmp'
+  base64: string
+  size: number
+  nextOffset: number | null
 }
 
 export interface HistoryPreview extends HistoryEntry {
@@ -168,7 +185,11 @@ declare module 'orca' {
     'weixin.activity.clear': { output: WeixinSnapshot }
     'weixin.history.page': { input: HistoryQuery; output: HistoryPage }
     'weixin.history.text': { input: HistoryPosition & { offset: number }; output: HistoryText }
-    'weixin.history.attachment.copy': { input: HistoryPosition & { index: number }; output: { copied: boolean } }
+    'weixin.history.attachment.copy': { input: HistoryAttachmentLocator; output: { copied: boolean } }
+    'weixin.history.attachment.image': {
+      input: HistoryAttachmentLocator & { offset: number }
+      output: HistoryImageChunk
+    }
   }
   interface PluginPanelEvents {
     'weixin.state': WeixinSnapshot

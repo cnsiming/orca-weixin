@@ -61,19 +61,19 @@ test('multiple processes append complete multi-block records and rotate by Shang
   }
 })
 
-test('writer recovers an abandoned process lock and isolates an interrupted JSON line', async (t) => {
+test('kernel append ignores a reused PID marker and leaves a live legacy lock untouched', async (t) => {
   const root = await tempState(t)
   const file = path.join(root, 'history', '2026-06.jsonl')
   const lock = `${file}.lock`
   await fs.mkdir(lock, { recursive: true })
-  const { stdout } = await exec(process.execPath, ['--eval', 'console.log(process.pid)'])
-  await fs.writeFile(path.join(lock, `${stdout.trim()}-aaa`), '')
-  await fs.writeFile(file, '{"incomplete":')
+  const marker = path.join(lock, `${process.pid}-aaa`)
+  await fs.writeFile(marker, 'owner')
+  const old = new Date('2020-01-01')
+  await fs.utimes(lock, old, old)
+  await fs.utimes(marker, old, old)
   assert.equal(await appendHistory(root, { ...entry, text: '完整记录' }), true)
-  const [incomplete, complete] = (await fs.readFile(file, 'utf8')).split('\n')
-  assert.equal(incomplete, '{"incomplete":')
-  assert.equal(JSON.parse(complete).text, '完整记录')
-  await assert.rejects(fs.stat(lock), { code: 'ENOENT' })
+  assert.equal((await records(root, '2026-06'))[0].text, '完整记录')
+  assert.equal(await fs.readFile(marker, 'utf8'), 'owner')
   if (process.platform !== 'win32') assert.equal((await fs.stat(file)).mode & 0o777, 0o600)
 })
 
@@ -114,12 +114,17 @@ test('real CLI records proactive and cross-Bot sends, rejects failed sends, and 
   await fs.writeFile(bodyFile, fullText)
   await fs.writeFile(attachment, 'fixture')
   assert.match((await runSend(['--text-file', bodyFile, '--file', attachment])).stdout, /OK sent/)
+  const inboundStart = Date.now() - 2_000
+  assert.equal(await appendHistory(root, {
+    ...entry, timestamp: inboundStart, receivedAt: inboundStart, direction: 'inbound', botName: 'Codex',
+    agent: 'codex', requestId: 'wechat-root-1', text: '跨 Bot 的原始请求'
+  }), true)
   assert.match((await runSend(['--bot', 'Codex', '--history-req', 'wechat-root-1',
-    '--text', '【Codex】\n跨 Bot 回传'])).stdout, /OK sent/)
+    '--model', 'fixture-gpt', '--effort', 'high', '--text', '【Codex】\n跨 Bot 回传'])).stdout, /OK sent/)
   await assert.rejects(runSend(['--bot', 'Entry', '--req', 'wechat-root-2', '--text', '发送失败'], true),
     { code: 1, stderr: /ret=42.*fixture rejection/ })
   const month = historyDay(Date.now()).slice(0, 7)
-  const history = await records(root, month)
+  const history = (await records(root, month)).filter((row) => row.direction === 'outbound')
   assert.equal(history.length, 3)
   assert.equal(history[0].text, fullText)
   assert.equal(history[0].status, 'ok')
@@ -130,9 +135,14 @@ test('real CLI records proactive and cross-Bot sends, rejects failed sends, and 
   assert.equal(attachmentRecord.size, 7)
   assert.ok(attachmentRecord.identity.ino)
   assert.equal(history[0].botName, 'CLI')
+  assert.equal(history[0].latencyMs, undefined)
   assert.equal(history[1].text, '【Codex】\n跨 Bot 回传')
   assert.equal(history[1].botName, 'Codex')
   assert.equal(history[1].requestId, 'wechat-root-1')
+  assert.equal(history[1].agent, 'codex')
+  assert.equal(history[1].model, 'fixture-gpt')
+  assert.equal(history[1].effort, 'high')
+  assert.ok(history[1].latencyMs >= 2_000)
   assert.equal(history[2].requestId, 'wechat-root-2')
   assert.equal(history[2].status, 'error')
   assert.match(history[2].error, /fixture rejection/)

@@ -21,6 +21,9 @@ export interface PendingReqMeta {
   explicit: boolean
   fromUserId: string
   createdAt: number
+  dispatchedAt?: number
+  responderBot?: string
+  targetAgent?: string
 }
 
 export interface PendingReqEntry extends PendingReqMeta {
@@ -28,6 +31,7 @@ export interface PendingReqEntry extends PendingReqMeta {
 }
 
 const REQ_TTL_MS = 24 * 3600_000
+const MAX_FALLBACK_NOTICES = 500
 
 export function resolveDefaultStateDir(): string {
   if (process.env.ORCA_WEIXIN_STATE_DIR?.trim()) {
@@ -153,6 +157,33 @@ export class StateStore {
     return this.readJson<Record<string, number>>('delivered-reqs.json', {})
   }
 
+  getConsumedFallbackNotices(): Map<string, number> {
+    const raw = this.readJson<unknown>('consumed-fallback-notices.json', {})
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return new Map()
+    const cutoff = Date.now() - REQ_TTL_MS
+    return new Map(Object.entries(raw)
+      .filter((entry): entry is [string, number] =>
+        typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] >= cutoff)
+      .sort((a, b) => a[1] - b[1]).slice(-MAX_FALLBACK_NOTICES))
+  }
+
+  consumeFallbackNotices(ids: Iterable<string>): void {
+    const selected = [...ids].filter(Boolean)
+    if (selected.length === 0) return
+    const consumed = this.getConsumedFallbackNotices()
+    const now = Date.now()
+    let changed = false
+    for (const id of selected) {
+      if (consumed.has(id)) continue
+      consumed.set(id, now)
+      changed = true
+    }
+    if (changed) {
+      this.writeJsonSecure('consumed-fallback-notices.json',
+        Object.fromEntries([...consumed].slice(-MAX_FALLBACK_NOTICES)))
+    }
+  }
+
   markDeliveredReq(reqId: string): void {
     const delivered = this.getDeliveredReqs()
     delivered[reqId] = Date.now()
@@ -178,7 +209,11 @@ export class StateStore {
         botName: String(meta.botName || ''),
         explicit: Boolean(meta.explicit),
         fromUserId: String(meta.fromUserId || ''),
-        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now()
+        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now(),
+        ...(typeof meta.dispatchedAt === 'number' && Number.isFinite(meta.dispatchedAt)
+          ? { dispatchedAt: meta.dispatchedAt } : {}),
+        ...(typeof meta.responderBot === 'string' ? { responderBot: meta.responderBot } : {}),
+        ...(typeof meta.targetAgent === 'string' ? { targetAgent: meta.targetAgent } : {})
       }
     }
     return active

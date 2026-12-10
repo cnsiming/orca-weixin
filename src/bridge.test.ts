@@ -4,6 +4,115 @@ import path from 'node:path'
 import { queryHistory, readHistoryText } from './history'
 import { assert, test } from 'orca/testing'
 import { WeixinBridgeService, buildOrcaEnv, describeOrcaFailure, resolveOrcaBin } from './bridge'
+import { InboundBatches, type BridgeClock } from './inbound-batches'
+import type { WeixinMessageItem } from './ilink'
+
+const fastBatches = { textMs: 10, attachmentMs: 30, maxMs: 60 }
+
+class TestClock implements BridgeClock {
+  private readonly epoch = Date.now()
+  private at = 0
+  private sequence = 0
+  private readonly timers = new Map<number, { at: number; run: () => void }>()
+
+  now() { return this.at }
+  wallTime() { return this.epoch + this.at }
+
+  after(ms: number, run: () => void) {
+    const id = ++this.sequence
+    this.timers.set(id, { at: this.at + ms, run })
+    return () => { this.timers.delete(id) }
+  }
+
+  async tick(ms: number) {
+    const target = this.at + ms
+    while (true) {
+      const due = [...this.timers].sort(([, a], [, b]) => a.at - b.at)[0]
+      if (!due || due[1].at > target) break
+      this.timers.delete(due[0])
+      this.at = due[1].at
+      due[1].run()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    this.at = target
+  }
+
+  get pendingTimers() { return this.timers.size }
+}
+
+async function until(condition: () => boolean, description: string) {
+  const until = Date.now() + 2_500
+  while (!condition() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.ok(condition(), description)
+}
+
+function timedBridge(root: string, clock: TestClock, fallbackGraceMs = 5_000, prefix = 'req') {
+  let nextPoll: ((response: Response) => void) | null = null
+  let sequence = 0
+  const requests: { id: string; to: string; body: string }[] = []
+  const inbox: Record<string, unknown>[] = []
+  const pollTimes: number[] = []
+  const sent: string[] = []
+  const bridge = new WeixinBridgeService({
+    stateDir: root, clock, fallbackGraceMs,
+    runOrca(args) {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({ result: { bots: [
+          { id: 'entry', name: 'Entry', agent: 'codex' }, { id: 'other', name: 'Other', agent: 'grok' }
+        ] } })
+      }
+      if (args[0] === 'terminal' && args[1] === 'list') return JSON.stringify({
+        result: { terminals: [{ handle: 'term_timed', title: 'WeChat Bridge', connected: true }] }
+      })
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        const id = `${prefix}-${requests.length + 1}`
+        const to = args[args.indexOf('--to') + 1]
+        requests.push({ id, to, body: fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') })
+        return JSON.stringify({ result: { messageId: id } })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        pollTimes.push(clock.now())
+        return JSON.stringify({ result: { messages: inbox } })
+      }
+      throw new Error(`Unexpected Orca command: ${args.join(' ')}`)
+    },
+    async fetchFn(url, init) {
+      const endpoint = String(url)
+      if (endpoint === 'https://fixture.invalid/image') return new Response('fixture attachment bytes')
+      if (endpoint.endsWith('/getupdates')) {
+        return new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal
+          const onAbort = () => reject(new Error('poll aborted'))
+          signal?.addEventListener('abort', onAbort, { once: true })
+          nextPoll = (response) => { signal?.removeEventListener('abort', onAbort); resolve(response) }
+        })
+      }
+      if (endpoint.endsWith('/sendmessage')) {
+        const { msg } = JSON.parse(String(init?.body))
+        sent.push(msg.item_list[0].text_item.text)
+      }
+      return Response.json({ ret: 0 })
+    }
+  })
+  bridge.store.saveAccount({
+    accountId: 'fixture', botToken: 'fixture', ownerUserId: 'owner', baseUrl: 'https://fixture.invalid',
+    cdnBaseUrl: 'https://fixture.invalid', savedAt: ''
+  })
+  bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+  async function post(input: string | WeixinMessageItem[], user = 'owner', id?: string) {
+    await until(() => nextPoll !== null, 'bridge is waiting for fixture updates')
+    const take = nextPoll!
+    nextPoll = null
+    const cursor = `cursor-${++sequence}`
+    take(Response.json({ get_updates_buf: cursor, msgs: [{
+      message_id: id || `wx-${sequence}`, from_user_id: user, message_type: 1,
+      item_list: typeof input === 'string' ? [{ type: 1, text_item: { text: input } }] : input
+    }] }))
+    await until(() => nextPoll !== null, 'bridge has consumed the fixture update')
+    return cursor
+  }
+  return { bridge, inbox, post, pollTimes, requests, sent }
+}
 
 test('resolveOrcaBin and buildOrcaEnv resolve Windows resources/bin/orca.exe and preserve delimiters', () => {
   const winCli = 'E:\\AI-APP\\Orca\\resources\\bin\\orca.exe'
@@ -82,6 +191,7 @@ test('resolveSenderHandle enforces env -> live connected config -> bridge title 
 
   const bridge = new WeixinBridgeService({
     stateDir: root,
+      inboundTiming: fastBatches,
     runOrca(args) {
       if (args[0] === 'terminal' && args[1] === 'list') {
         if (mode === 'error') throw new Error('connect ECONNREFUSED')
@@ -166,6 +276,7 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      inboundTiming: fastBatches,
       runOrca(args) {
         calls.push(args)
         if (args[0] === 'bot' && args[1] === 'list') {
@@ -330,10 +441,15 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
       assert.ok(sentWeixin.every((send) => send.to === 'owner' && send.contextToken === 'ctx-1'))
       assert.equal(sentWeixin.map((send) => send.text).join(''), outboundText)
       assert.ok(bridge.store.getDeliveredReqs()['msg_req_unified_1'], 'request should be marked delivered')
+      await bridge.stop()
       const history = await queryHistory(root, {})
       assert.equal(history.entries.length, 2)
       const inbound = history.entries.find((entry) => entry.direction === 'inbound')!
       const outbound = history.entries.find((entry) => entry.direction === 'outbound')!
+      assert.equal(outbound.agent, 'antigravity')
+      assert.equal(outbound.model, undefined)
+      assert.equal(outbound.effort, undefined)
+      assert.equal(typeof outbound.latencyMs, 'number')
       for (const [entry, expected] of [[inbound, inboundText], [outbound, outboundText]] as const) {
         assert.equal(entry.botName, 'Entry')
         assert.equal(entry.status, 'ok')
@@ -367,9 +483,18 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
     const sendCalls: string[][] = []
     const renameCalls: string[][] = []
     let polls = 0
+    let releaseHistory!: () => void
+    const delayedHistory = new Promise<void>((resolve) => { releaseHistory = resolve })
+    let firstHistorySettled = false
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      inboundTiming: fastBatches,
+      async writeHistory() {
+        await delayedHistory
+        firstHistorySettled = true
+        return false
+      },
       runOrca(args) {
         if (args[0] === 'bot' && args[1] === 'list') {
           return JSON.stringify({
@@ -477,6 +602,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
       }
 
       assert.equal(sendCalls.length, 3)
+      assert.equal(firstHistorySettled, false, 'the bridge dispatches while a history write is blocked')
 
       // 1. Existing open subchat -> uses most recent open chat ID, strips prefix via chat rename
       assert.equal(sendCalls[0][sendCalls[0].indexOf('--to') + 1], 'bot:BotHasSubchat')
@@ -496,9 +622,11 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--to') + 1], 'bot:BotLegacyCli')
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--chat') + 1], '微信 ClawBot')
       await bridge.stop()
+      assert.equal(firstHistorySettled, false, 'the bridge stops while a history write is blocked')
       assert.equal(bridge.getPendingRequests().length, 3)
       assert.equal(bridge.store.getActivity().filter((entry) => entry.direction === 'inbound').length, 3)
     } finally {
+      releaseHistory()
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -513,6 +641,7 @@ test('unified cross-Bot forwarding preserves the target and request for the CLI 
     let polls = 0
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      inboundTiming: fastBatches,
       runOrca(args) {
         calls.push(args)
         if (args[0] === 'bot' && args[1] === 'list') {
@@ -580,9 +709,10 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      inboundTiming: fastBatches,
       runOrca(args) {
         if (args[0] === 'bot' && args[1] === 'list') {
-          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry' }] } })
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry' }, { id: 'b2', name: 'Other' }] } })
         }
         if (args[0] === 'terminal' && args[1] === 'list') {
           return JSON.stringify({ result: { terminals: [] } })
@@ -614,7 +744,7 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
                       from_user_id: 'owner',
                       message_type: 1,
                       context_token: 'ctx-e2',
-                      item_list: [{ type: 1, text_item: { text: 'second' } }]
+                      item_list: [{ type: 1, text_item: { text: '@Other second' } }]
                     }
                   ]
                 : []
@@ -660,7 +790,7 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
       const history = await queryHistory(root, {})
       assert.deepEqual(history.entries.filter((entry) => entry.direction === 'inbound').map((entry) => [
         entry.text, entry.status, Boolean(entry.error)
-      ]), [['second', 'error', true], ['first', 'error', true]])
+      ]), [['@Other second', 'error', true], ['first', 'error', true]])
       assert.equal(history.entries.filter((entry) => entry.direction === 'outbound').length, 2)
     } finally {
       await bridge.dispose()
@@ -680,9 +810,10 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
     const makeBridge = () =>
       new WeixinBridgeService({
         stateDir: root,
+        inboundTiming: fastBatches,
         runOrca(args) {
           if (args[0] === 'bot' && args[1] === 'list') {
-            return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
+            return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }, { id: 'b2', name: 'Other', agent: 'codex' }] } })
           }
           if (args[0] === 'terminal' && args[1] === 'list') {
             return JSON.stringify({
@@ -739,7 +870,7 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
                     from_user_id: 'owner',
                     message_type: 1,
                     context_token: 'ctx-u2',
-                    item_list: [{ type: 1, text_item: { text: 'q2' } }]
+                    item_list: [{ type: 1, text_item: { text: '@Other q2' } }]
                   }
                 ]
               })
@@ -808,7 +939,7 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
         await new Promise((r) => setTimeout(r, 20))
       }
 
-      assert.deepEqual(sentWeixin, ['reply-before-upgrade', 'reply-after-upgrade'])
+      assert.deepEqual(sentWeixin, ['reply-before-upgrade', '【Entry】\nreply-after-upgrade'])
       assert.equal(bridge2.getPendingRequests().length, 0)
     } finally {
       await bridge1.dispose()
@@ -827,6 +958,7 @@ test('fallback notice without real answer cancels typing and alerts WeChat after
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      inboundTiming: fastBatches,
       fallbackGraceMs: 20,
       runOrca(args) {
         if (args[0] === 'bot' && args[1] === 'list') {
@@ -863,6 +995,7 @@ test('fallback notice without real answer cancels typing and alerts WeChat after
                   type: 'status',
                   from: 'orca_session_id:sess_fail_1',
                   to: 'term_bridge',
+                  created_at: new Date(Date.now() + 1_000).toISOString(),
                   body: "兔斯基 ended its turn without answering your question, so do it yourself or tell your owner that 兔斯基 couldn't take it."
                 }
               ]
@@ -916,10 +1049,268 @@ test('fallback notice without real answer cancels typing and alerts WeChat after
       assert.equal(sentWeixin.length, 1)
       assert.match(sentWeixin[0], /兔斯基.*本轮未正常返回/)
       assert.equal(bridge.getPendingRequests().length, 0)
+      await bridge.stop()
       const history = await queryHistory(root, {})
       assert.equal(history.entries.find((entry) => entry.direction === 'outbound')?.text, sentWeixin[0])
     } finally {
       await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('aggregation caps extensions and keeps different users and targets independent', async () => {
+  const clock = new TestClock()
+  const dispatched: string[][] = []
+  const batches = new InboundBatches<string>(clock, { textMs: 1_800, attachmentMs: 5_000, maxMs: 9_000 },
+    async (items) => { dispatched.push(items) },
+    (err) => { throw err })
+  void batches.add('owner-a/Entry', '首张图片', true)
+  await clock.tick(1_500)
+  void batches.add('owner-b/Entry', '另一用户', false)
+  void batches.add('owner-a/Other', '不同目标', false)
+  await clock.tick(2_800)
+  assert.deepEqual(dispatched, [['另一用户'], ['不同目标']])
+  const capped = batches.add('owner-a/Entry', '第二张图片', true)
+  await clock.tick(4_400)
+  void batches.add('owner-a/Entry', '末尾正文', false)
+  assert.equal(dispatched.length, 2)
+  await clock.tick(300)
+  await capped
+  assert.deepEqual(dispatched[2], ['首张图片', '第二张图片', '末尾正文'])
+  await batches.flush()
+  assert.equal(clock.pendingTimers, 0)
+})
+
+test('image plus text four seconds later dispatches once, commands stay immediate, and history shares one ID', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(process.env.ORCA_WEIXIN_STATE_DIR || os.tmpdir(), 'weixin-aggregate-'))
+    const clock = new TestClock()
+    const { bridge, inbox, post, requests, sent } = timedBridge(root, clock)
+    try {
+      await bridge.start()
+      const photo: WeixinMessageItem = { type: 2, image_item: {
+        file_name: '先发图片.png', media: { full_url: 'https://fixture.invalid/image' }
+      } }
+      await post([photo], 'owner', 'photo')
+      assert.equal(bridge.store.getSyncBuf(), '', 'an undispatched batch must not advance the persisted cursor')
+      await clock.tick(4_000)
+      assert.equal(requests.length, 0)
+      await post('图的说明文字')
+      const cursor = await post('/bots')
+      assert.ok(sent.some((text) => text.includes('本机可用 Orca Bot')), 'the command responds inside the batch window')
+      await post('另一微信账号不参与', 'stranger')
+      await post([photo], 'owner', 'photo')
+      await clock.tick(1_799)
+      assert.equal(requests.length, 0)
+      await clock.tick(1)
+      await until(() => requests.length === 1, 'image and the text four seconds later dispatch together')
+      assert.match(requests[0].body, /附件：\n- \[image\]/)
+      assert.match(requests[0].body, /图的说明文字/)
+      assert.equal((requests[0].body.match(/\[image\]/g) ?? []).length, 1, 'a replay must not duplicate the attachment')
+      await until(() => bridge.store.getSyncBuf() >= cursor, 'the checkpoint advances after dispatch')
+      inbox.push({
+        id: 'merged-answer', type: 'status', thread_id: 'req-1',
+        payload: { requestId: 'req-1', model: 'unverified-default', effort: 'unknown',
+          botAnswer: { from: 'Entry' } }, body: '图和文字一起处理'
+      })
+      await clock.tick(200)
+      assert.ok(sent.includes('图和文字一起处理'))
+      assert.ok(sent.every((text) => !text.includes('本轮未正常返回')))
+
+      await post('文字一')
+      await clock.tick(1_000)
+      await post('文字二')
+      await clock.tick(1_799)
+      assert.equal(requests.length, 1)
+      await clock.tick(1)
+      await until(() => requests.length === 2, 'adjacent text is combined')
+      assert.match(requests[1].body, /文字一\n\n文字二/)
+
+      await post('旧默认路由')
+      await post('/use Other')
+      assert.ok(sent.some((text) => text.includes('默认回答切换为：Other')))
+      await post('新默认路由')
+      await bridge.stop()
+      assert.equal(clock.pendingTimers, 0)
+      assert.equal(requests.length, 4)
+      assert.ok(requests[2].body.includes('旧默认路由'))
+      assert.ok(!requests[2].body.includes('新默认路由'))
+      assert.match(requests[3].body, /微信指定 @Other/)
+      const entries = (await queryHistory(root, {})).entries
+      const sentReply = entries.find((entry) => entry.direction === 'outbound' && entry.requestId === 'req-1')!
+      assert.equal(sentReply.agent, 'codex')
+      assert.equal(sentReply.model, undefined)
+      assert.equal(sentReply.effort, undefined)
+      assert.equal(sentReply.latencyMs, 6_000, 'latency includes the incoming batch window')
+      assert.deepEqual(entries.filter((entry) => entry.requestId === 'req-1' && entry.direction === 'inbound')
+        .map((entry) => [entry.text, entry.attachments.length]), [['图的说明文字', 0], ['', 1]])
+      const image = entries.find((entry) => entry.requestId === 'req-1' && entry.attachments.length > 0)!
+      assert.equal(fs.readFileSync(image.attachments[0].path!, 'utf8'), 'fixture attachment bytes')
+      assert.ok(entries.every((entry) => entry.text !== '另一微信账号不参与'))
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('the forwarder polls at 1500/400 ms and keeps an older fallback after a newer request succeeds', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(process.env.ORCA_WEIXIN_STATE_DIR || os.tmpdir(), 'weixin-reply-clock-'))
+    const clock = new TestClock()
+    const { bridge, inbox, post, pollTimes, requests, sent } = timedBridge(root, clock)
+    try {
+      await bridge.start()
+      await post('先发独立消息')
+      await clock.tick(1_499)
+      assert.deepEqual(pollTimes, [0])
+      await clock.tick(301)
+      assert.deepEqual(pollTimes, [0, 1_500], 'a new pending request does not wake an existing sleep')
+      await until(() => requests.length === 1, 'first request sent')
+      inbox.push({
+        id: 'req-1', type: 'question', from_handle: 'term_timed', to_handle: 'orca_session_id:same'
+      }, {
+        id: 'fallback-only', type: 'status', from_handle: 'orca_session_id:same', to_handle: 'term_timed',
+        created_at: new Date(clock.wallTime() + 1).toISOString(),
+        body: 'Entry ended its turn without replying'
+      })
+      await clock.tick(1_200)
+      assert.equal(pollTimes.at(-1), 3_000)
+      assert.deepEqual(sent, [], 'older fallback is waiting for grace')
+      await post('后发独立消息')
+      await clock.tick(399)
+      assert.equal(pollTimes.at(-1), 3_000)
+      await clock.tick(1)
+      assert.equal(pollTimes.at(-1), 3_400)
+      await clock.tick(1_400)
+      await until(() => requests.length === 2, 'a message outside the previous window gets a separate request')
+      inbox.splice(0, inbox.length, {
+        id: 'answer-second', type: 'status', thread_id: 'req-2',
+        payload: { requestId: 'req-2', botAnswer: { from: 'Entry' } }, body: '后发消息成功返回'
+      }, {
+        id: 'late-fallback-second', type: 'status', thread_id: 'req-2', from_handle: 'orca_session_id:same',
+        body: 'Entry ended its turn without replying'
+      })
+      await clock.tick(200)
+      assert.deepEqual(sent, ['后发消息成功返回'])
+      assert.deepEqual(bridge.getPendingRequests().map((entry) => entry.requestId), ['req-1'])
+      await clock.tick(3_199)
+      assert.equal(sent.length, 1)
+      await clock.tick(1)
+      assert.equal(pollTimes.at(-1), 8_200)
+      assert.match(sent[1], /本轮未正常返回/)
+      assert.equal(bridge.getPendingRequests().length, 0)
+      await clock.tick(1_499)
+      assert.equal(pollTimes.at(-1), 8_200, 'once pending empties it uses the idle interval')
+      await clock.tick(1)
+      assert.equal(pollTimes.at(-1), 9_700)
+      await bridge.stop()
+      assert.equal(clock.pendingTimers, 0)
+      assert.equal(sent.length, 2)
+      const outbound = (await queryHistory(root, {})).entries.filter((entry) => entry.direction === 'outbound')
+      assert.deepEqual(outbound.map((entry) => entry.requestId), ['req-1', 'req-2'])
+      assert.equal(outbound[1].latencyMs, 2_000, 'reply uses the newer request arrival time')
+      assert.equal(outbound[0].latencyMs, undefined, 'the fallback is a bridge alert')
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('old, equal, missing and invalid anonymous fallback timestamps cannot retire a new request', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(process.env.ORCA_WEIXIN_STATE_DIR || os.tmpdir(), 'weixin-stale-fallback-'))
+    const clock = new TestClock()
+    const { bridge, inbox, post, sent } = timedBridge(root, clock, 4_000)
+    try {
+      await bridge.start()
+      await post('正在等真正的回复')
+      await clock.tick(1_800)
+      await until(() => bridge.getPendingRequests().length === 1, 'new pending request exists')
+      const request = bridge.getPendingRequests()[0]
+      inbox.push({
+        id: request.requestId, type: 'question', from_handle: 'term_timed', to_handle: 'orca_session_id:same'
+      })
+      for (const [index, createdAt] of [
+        new Date(request.createdAt - 60_000).toISOString(),
+        new Date(request.createdAt).toISOString(),
+        new Date(request.createdAt + 1_000).toISOString(),
+        undefined,
+        'invalid',
+        '2026-02-30T12:00:00.000Z',
+        Math.floor(request.createdAt / 1000),
+        new Date(request.createdAt + 60_000).toISOString().slice(0, -1)
+      ].entries()) {
+        inbox.push({
+          id: `stale-${index}`, type: 'status', from_handle: 'orca_session_id:same', to_handle: 'term_timed',
+          created_at: createdAt, body: 'Entry ended its turn without answering your question'
+        })
+      }
+      await clock.tick(6_000)
+      assert.deepEqual(sent, [])
+      assert.deepEqual(bridge.getPendingRequests().map((entry) => entry.requestId), [request.requestId])
+      inbox.push({
+        id: 'real-answer', type: 'status', thread_id: request.requestId,
+        payload: { requestId: request.requestId, botAnswer: { from: 'Entry' } }, body: '真实回复已经到达'
+      })
+      await clock.tick(400)
+      assert.deepEqual(sent, ['真实回复已经到达'])
+      assert.equal(bridge.getPendingRequests().length, 0)
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('a valid anonymous terminal notice is consumed once and cannot attach again after restart', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(process.env.ORCA_WEIXIN_STATE_DIR || os.tmpdir(), 'weixin-consumed-fallback-'))
+    const clock = new TestClock()
+    const first = timedBridge(root, clock, 4_000)
+    let next: ReturnType<typeof timedBridge> | undefined
+    const matching = (id: string) => ({
+      id, type: 'question', from_handle: 'term_timed', to_handle: 'orca_session_id:same'
+    })
+    const notice = {
+      id: 'one-notice', type: 'status', from_handle: 'orca_session_id:same', to_handle: 'term_timed',
+      created_at: new Date(Date.now() + 60_000).toISOString(),
+      body: 'Entry ended its turn without answering your question'
+    }
+    try {
+      await first.bridge.start()
+      await first.post('第一个请求')
+      await clock.tick(1_800)
+      await until(() => first.bridge.getPendingRequests().length === 1, 'original pending exists')
+      first.inbox.push(matching('req-1'), notice, notice)
+      await clock.tick(5_199)
+      assert.equal(first.sent.length, 0)
+      await clock.tick(1)
+      assert.match(first.sent[0], /本轮未正常返回/)
+      assert.equal(first.bridge.getPendingRequests().length, 0)
+      await clock.tick(3_000)
+      assert.equal(first.sent.length, 1)
+      assert.equal(first.bridge.store.getConsumedFallbackNotices().has(notice.id), true)
+      await first.bridge.dispose()
+
+      const nextClock = new TestClock()
+      const restarted = timedBridge(root, nextClock, 4_000, 'after-restart')
+      next = restarted
+      await restarted.bridge.start()
+      await restarted.post('重启后的新请求')
+      await nextClock.tick(1_800)
+      await until(() => restarted.bridge.getPendingRequests().length === 1, 'new pending exists after restart')
+      assert.ok(Date.parse(notice.created_at) > restarted.bridge.getPendingRequests()[0].createdAt,
+        'this fixture would pass the timestamp gate without the persisted receipt')
+      restarted.inbox.push(matching('after-restart-1'), notice)
+      await nextClock.tick(6_000)
+      assert.deepEqual(restarted.sent, [])
+      assert.equal(restarted.bridge.getPendingRequests()[0].requestId, 'after-restart-1')
+    } finally {
+      await first.bridge.dispose()
+      await next?.bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
     }
   })

@@ -25,6 +25,13 @@
         "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
+      },
+      {
+        "id": "weixin-history",
+        "title": "微信聊天记录",
+        "icon": "file-text",
+        "entry": "src/history-web.ts",
+        "ui": "html"
       }
     ],
     "commands": [

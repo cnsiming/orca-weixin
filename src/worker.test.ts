@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { appendHistory } from '../bin/history.cjs'
+import { appendHistory, attachmentFileMetadata } from '../bin/history.cjs'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { FetchLike } from './ilink'
 import * as main from './worker'
@@ -157,14 +157,23 @@ test('worker answers snapshot, config updates, QR generation with verify code, a
     const cleared = await worker.request('weixin.activity.clear')
     assert.equal(cleared.activity.length, 0)
 
+    const bmp = Buffer.from('Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAADEDgAAxA4AAAAAAAAAAAAAAIAAAIAAAAAAgAAAgAAAAA==', 'base64')
+    const fixture = path.join(stateDir, '原图.bmp')
+    fs.writeFileSync(fixture, bmp)
     assert.equal(await appendHistory(stateDir, {
       timestamp: Date.now(), direction: 'outbound', botName: 'Codex', text: '历史记录',
-      attachments: [], status: 'ok'
+      attachments: [{ kind: 'image', path: fixture, ...await attachmentFileMetadata(fixture) }], status: 'ok'
     }), true)
     const history = await worker.request('weixin.history.page', { botName: 'Codex' })
     assert.equal(history.entries.length, 1)
     const body = await worker.request('weixin.history.text', { ...history.entries[0].position, offset: 0 })
     assert.equal(body.text, '历史记录')
+    const locator = { ...history.entries[0].position, index: 0, offset: 0 }
+    await assert.rejects(worker.request('weixin.history.attachment.image', locator, { panel: 'weixin-clawbot' }),
+      /只有聊天记录面板可以读取原图/)
+    const image = await worker.request('weixin.history.attachment.image', locator, { panel: 'weixin-history' })
+    assert.equal(image.mime, 'image/bmp')
+    assert.deepEqual(Buffer.from(image.base64, 'base64'), bmp)
 
     // Logout removes local account credentials
     const loggedOut = await worker.request('weixin.account.logout')

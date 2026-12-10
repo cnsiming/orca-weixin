@@ -1,6 +1,6 @@
 import fs, { type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
-import { historyDay } from '../bin/history.cjs'
+import { historyDay, parseHistoryLine } from '../bin/history.cjs'
 import type { HistoryAttachment, HistoryEntry, HistoryPage, HistoryPosition, HistoryQuery, HistoryText } from './protocol'
 
 const MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/
@@ -14,18 +14,22 @@ function isMissing(err: unknown): boolean {
 }
 
 function parseEntry(line: Buffer): HistoryEntry | null {
-  try {
-    const value = JSON.parse(line.toString('utf8')) as HistoryEntry
-    if (typeof value?.id === 'string' && Number.isFinite(value.timestamp) &&
+  const value = parseHistoryLine(line.toString('utf8')) as HistoryEntry | null
+  if (typeof value?.id === 'string' && Number.isFinite(value.timestamp) &&
         Math.abs(value.timestamp) <= 8.64e15 && typeof value.text === 'string' &&
         typeof value.botName === 'string' && Array.isArray(value.attachments) &&
         (value.direction === 'inbound' || value.direction === 'outbound') &&
         (value.status === 'ok' || value.status === 'error')) {
-      value.attachments = value.attachments.flatMap(normalizeAttachment)
-      return value
+    value.attachments = value.attachments.flatMap(normalizeAttachment)
+    if (typeof value.error === 'string') value.error = value.error.slice(0, 500)
+    for (const key of ['agent', 'model', 'effort'] as const) {
+      if (typeof value[key] === 'string' && value[key].trim()) value[key] = value[key].trim().slice(0, 128)
+      else delete value[key]
     }
-  } catch {
-    // An interrupted append can leave an incomplete line.
+    if (typeof value.latencyMs !== 'number' || !Number.isSafeInteger(value.latencyMs) || value.latencyMs < 0) {
+      delete value.latencyMs
+    }
+    return value
   }
   return null
 }
@@ -38,7 +42,7 @@ function normalizeAttachment(value: unknown): HistoryAttachment[] {
   if (typeof raw.path === 'string') result.path = raw.path
   if (typeof raw.fileName === 'string') result.fileName = raw.fileName
   if (typeof raw.size === 'number' && Number.isSafeInteger(raw.size) && raw.size >= 0) result.size = raw.size
-  if (typeof raw.error === 'string') result.error = raw.error
+  if (typeof raw.error === 'string') result.error = raw.error.slice(0, 500)
   if (raw.identity && ['dev', 'ino', 'mtimeNs', 'size'].every((key) =>
     typeof raw.identity?.[key as keyof typeof raw.identity] === 'string')) {
     result.identity = raw.identity
@@ -46,7 +50,7 @@ function normalizeAttachment(value: unknown): HistoryAttachment[] {
   return [result]
 }
 
-async function readBytes(handle: FileHandle, start: number, size: number): Promise<Buffer> {
+export async function readBytes(handle: FileHandle, start: number, size: number): Promise<Buffer> {
   const buffer = Buffer.alloc(size)
   let read = 0
   while (read < size) {
@@ -135,10 +139,12 @@ export async function queryHistory(stateDir: string, query: HistoryQuery): Promi
     page.before = before
     const keyword = query.keyword?.trim().toLowerCase()
     const bot = query.botName?.trim().toLowerCase()
+    const model = query.model?.trim().toLowerCase()
     for await (const { start, end, line } of readLines(handle, before)) {
       const entry = parseEntry(line)
       if (!entry || (day && historyDay(entry.timestamp) !== day) ||
-          (bot && entry.botName.toLowerCase() !== bot)) continue
+          (bot && entry.botName.toLowerCase() !== bot) ||
+          (model && entry.model?.toLowerCase() !== model)) continue
       const body = messageText(entry)
       if (keyword && ![body, entry.botName, entry.error, ...entry.attachments.flatMap((a) => [a?.fileName, a?.path])]
         .some((value) => typeof value === 'string' && value.toLowerCase().includes(keyword))) continue
@@ -181,7 +187,13 @@ export async function readHistoryEntry(
         (await readBytes(handle, end, 1))[0] !== 10) {
       throw new Error('聊天记录位置无效')
     }
-    const entry = parseEntry(await readBytes(handle, start, end - start))
+    const parts: Buffer[] = []
+    for (let offset = start; offset < end; offset += BLOCK_SIZE) {
+      const block = await readBytes(handle, offset, Math.min(BLOCK_SIZE, end - offset))
+      if (block.includes(10)) throw new Error('聊天记录位置无效')
+      parts.push(block)
+    }
+    const entry = parseEntry(Buffer.concat(parts))
     if (!entry || entry.id !== id) throw new Error('聊天记录已更改，请刷新后重试')
     return entry
   } finally {

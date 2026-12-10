@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { appendHistory, attachmentFileMetadata } from '../bin/history.cjs'
+import { appendHistory, attachmentFileMetadata, historyError } from '../bin/history.cjs'
 
 import {
   DEFAULT_BASE_URL,
@@ -32,8 +33,10 @@ import type {
   HistoryEntry,
   OrcaBotInfo,
   QrViewState,
+  RoutingMode,
   WeixinSnapshot
 } from './protocol'
+import { bridgeClock, InboundBatches, type BridgeClock, type InboundTiming } from './inbound-batches'
 import { encodeQrMatrix, renderQrPng, renderQrSvg, renderQrUnicode } from './qrcode'
 import {
   formatAgentsListReply,
@@ -44,7 +47,6 @@ import {
   resolveEntryBotName
 } from './routing'
 import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
-import { HistoryAttachmentPreviews } from './history-attachments'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -152,6 +154,9 @@ export interface WeixinBridgeOptions {
   fallbackGraceMs?: number
   fetchFn?: FetchLike
   runOrca?: RunOrcaFn
+  writeHistory?: typeof appendHistory
+  clock?: BridgeClock
+  inboundTiming?: InboundTiming
   onStateChange?: (snapshot: WeixinSnapshot) => void
   onNotify?: (title: string, body: string) => void
   onLog?: (message: string) => void
@@ -166,6 +171,19 @@ export interface DrainBridgeResult {
   snapshot: WeixinSnapshot
   remainingPending: PendingReqEntry[]
   pendingReqsFile: string
+}
+
+interface QueuedInbound {
+  account: AccountRecord
+  fromUserId: string
+  contextToken?: string
+  targetBot: string
+  entryBot: string
+  routingMode: RoutingMode
+  effectiveText: string
+  explicit: boolean
+  downloaded: Promise<DownloadedMedia[]>
+  history: Omit<HistoryEntry, 'id'>
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
@@ -277,28 +295,46 @@ function emptyQrState(): QrViewState {
   }
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal, clock = bridgeClock): Promise<void> {
   if (signal?.aborted) return Promise.resolve()
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const cancel = clock.after(ms, () => {
       signal?.removeEventListener('abort', onAbort)
       resolve()
-    }, ms)
+    })
     const onAbort = () => {
-      clearTimeout(timer)
+      cancel()
       resolve()
     }
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
+function inboxTimestamp(value: unknown): number | null {
+  // Orca's inbox serializes SQLite UTC timestamps as ISO strings. Also accept
+  // the original SQLite UTC form and numeric Unix milliseconds, never seconds.
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1e12 && value <= 8.64e15 ? value : null
+  }
+  if (typeof value !== 'string') return null
+  const utc = /^(\d{4}-\d{2}-\d{2})(T| )(\d{2}:\d{2}:\d{2})(\.\d{1,9})?(Z)?$/.exec(value)
+  if (!utc || (utc[2] === 'T' && !utc[5])) return null
+  const datePart = `${utc[1]}T${utc[3]}`
+  const timestamp = Date.parse(`${datePart}${utc[4] ?? ''}Z`)
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 19) === datePart
+    ? timestamp : null
+}
+
 export class WeixinBridgeService {
   readonly store: StateStore
-  readonly historyPreviews: HistoryAttachmentPreviews
   private readonly assetsDir: string
   private readonly cliPath: string
   private readonly fetchFn: FetchLike
   private readonly runOrca: RunOrcaFn
+  private readonly writeHistory: typeof appendHistory
+  private readonly clock: BridgeClock
+  private readonly inboundBatches: InboundBatches<QueuedInbound>
+  private inboundCheckpoint: Promise<void> = Promise.resolve()
   private readonly onStateChange?: (snapshot: WeixinSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly onLog?: (message: string) => void
@@ -320,21 +356,29 @@ export class WeixinBridgeService {
   private stopPromise: Promise<WeixinSnapshot> | null = null
   private readonly fallbackGraceMs: number
   private pendingReqs = new Map<string, PendingReqMeta>()
-  private fallbackSeenAt = new Map<string, number>()
+  private fallbackSeenAt = new Map<string, { seenAt: number; fromLabel: string; ids: Set<string> }>()
+  private fallbackNoticeOwners = new Map<string, string>()
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
   private terminalsLoaded = false
   private lastSenderCreateAt = 0
   private typingTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private historyWrites: Promise<void> = Promise.resolve()
+  private queuedHistoryWrites = 0
 
   constructor(opts: WeixinBridgeOptions = {}) {
     this.store = new StateStore(opts.stateDir)
     this.assetsDir = opts.assetsDir ?? DEFAULT_ASSETS_DIR
-    this.historyPreviews = new HistoryAttachmentPreviews(this.assetsDir)
     this.cliPath = opts.cliPath ?? DEFAULT_CLI_PATH
     this.fallbackGraceMs = opts.fallbackGraceMs ?? 4_000
     this.fetchFn = opts.fetchFn ?? fetch
     this.runOrca = opts.runOrca ?? defaultRunOrca
+    this.writeHistory = opts.writeHistory ?? appendHistory
+    this.clock = opts.clock ?? bridgeClock
+    this.inboundBatches = new InboundBatches(this.clock,
+      opts.inboundTiming ?? { textMs: 1_800, attachmentMs: 5_000, maxMs: 9_000 },
+      (items) => this.dispatchInboundBatch(items),
+      (err) => this.log(`Inbound batch failed: ${historyError(err)}`))
     this.onStateChange = opts.onStateChange
     this.onNotify = opts.onNotify
     this.onLog = opts.onLog
@@ -416,7 +460,7 @@ export class WeixinBridgeService {
           .map((b) => ({
             id: String(b.id ?? b.name),
             name: String(b.name),
-            agent: String(b.agent ?? 'bot')
+            agent: typeof b.agent === 'string' && b.agent.trim() ? b.agent : 'bot'
           }))
       }
     } catch (err) {
@@ -982,6 +1026,8 @@ export class WeixinBridgeService {
         await this.updatesTask.catch(() => {})
         this.updatesTask = null
       }
+      await this.inboundBatches.flush()
+      await this.inboundCheckpoint
 
       // 2. Stop the background reply forwarder loop and wait for any in-flight forward to exit.
       if (this.forwarderAbort) {
@@ -1033,6 +1079,11 @@ export class WeixinBridgeService {
           status: 'ok'
         })
       }
+      if (this.queuedHistoryWrites > 0) {
+        const timeout = new AbortController()
+        await Promise.race([this.historyWrites, sleep(500, timeout.signal)])
+        timeout.abort()
+      }
       return this.emit()
     }
 
@@ -1067,6 +1118,8 @@ export class WeixinBridgeService {
     this.cancelQrInternal()
     await this.stop()
     this.pendingReqs.clear()
+    this.fallbackSeenAt.clear()
+    this.fallbackNoticeOwners.clear()
     this.store.clearAccount()
     this.tokenExpired = false
     this.lastError = null
@@ -1082,11 +1135,7 @@ export class WeixinBridgeService {
 
   async dispose(): Promise<void> {
     this.cancelQrInternal()
-    try {
-      await this.stop()
-    } finally {
-      await this.historyPreviews.dispose()
-    }
+    await this.stop()
   }
 
   // -------------------------------------------------------------------------
@@ -1311,23 +1360,40 @@ export class WeixinBridgeService {
   // iLink Long-Poll Loop
   // -------------------------------------------------------------------------
 
+  private queueHistory(entry: Omit<HistoryEntry, 'id'>): void {
+    // Keep the bridge responsive even if a disk stalls. Bound the queue for this case.
+    if (this.queuedHistoryWrites >= 256) return
+    this.queuedHistoryWrites += 1
+    if (this.queuedHistoryWrites === 256) this.log('WeChat history write queue is full')
+    this.historyWrites = this.historyWrites.then(async () => {
+      if (!(await this.writeHistory(this.store.dir, entry))) this.log('WeChat history append failed')
+    }).catch(() => {
+      this.log('WeChat history append failed')
+    }).finally(() => {
+      this.queuedHistoryWrites -= 1
+    })
+  }
+
   private async sendLoggedText(
     opts: Parameters<typeof sendText>[0],
     botName: string,
-    requestId?: string
+    requestId?: string,
+    reply?: { agent?: string; receivedAt: number }
   ): Promise<void> {
     const entry: Omit<HistoryEntry, 'id'> = {
-      timestamp: Date.now(), direction: 'outbound', botName, text: opts.text, attachments: [],
-      status: 'ok', requestId
+      timestamp: this.clock.wallTime(), direction: 'outbound', botName, text: opts.text, attachments: [],
+      status: 'ok', requestId, agent: reply?.agent
     }
     try {
       await sendText(opts)
+      entry.timestamp = this.clock.wallTime()
+      if (reply && entry.timestamp >= reply.receivedAt) entry.latencyMs = entry.timestamp - reply.receivedAt
     } catch (err) {
       entry.status = 'error'
-      entry.error = err instanceof Error ? err.message : String(err)
+      entry.error = historyError(err)
       throw err
     } finally {
-      await appendHistory(this.store.dir, entry)
+      this.queueHistory(entry)
     }
   }
 
@@ -1388,6 +1454,7 @@ export class WeixinBridgeService {
         const nextUpdatesBuf =
           resp.get_updates_buf != null && resp.get_updates_buf !== '' ? resp.get_updates_buf : null
 
+        const completions = new Set<Promise<void>>()
         for (const msg of resp.msgs ?? []) {
           if (msg.message_type === MessageType.BOT) continue
           const msgId =
@@ -1421,11 +1488,17 @@ export class WeixinBridgeService {
             this.store.setContextToken(fromUserId, msg.context_token)
           }
 
-          await this.handleInboundMessage(account, msg, fromUserId)
+          const queued = await this.handleInboundMessage(account, msg, fromUserId)
+          if (queued) completions.add(queued.done)
         }
         if (nextUpdatesBuf !== null) {
           getUpdatesBuf = nextUpdatesBuf
-          this.store.saveSyncBuf(getUpdatesBuf)
+          // Keep polling from the latest cursor in memory, but checkpoint only after
+          // every message in this batch and preceding batches has been dispatched.
+          this.inboundCheckpoint = this.inboundCheckpoint.then(async () => {
+            await Promise.all(completions)
+            this.store.saveSyncBuf(nextUpdatesBuf)
+          }).catch((err) => this.log('Saving WeChat cursor failed: ' + historyError(err)))
         }
         if (signal.aborted) break
         if ((resp.msgs?.length ?? 0) === 0 && Date.now() - pollStartedAt < 100) {
@@ -1441,70 +1514,72 @@ export class WeixinBridgeService {
     }
   }
 
+  private async downloadInboundAttachments(
+    mediaItems: ReturnType<typeof extractMessageContent>['mediaItems'],
+    cdnBaseUrl: string,
+    history: Omit<HistoryEntry, 'id'>
+  ): Promise<DownloadedMedia[]> {
+    const downloaded: DownloadedMedia[] = []
+    for (const mItem of mediaItems) {
+      const kind = mItem.type === MessageItemType.IMAGE ? 'image' :
+        mItem.type === MessageItemType.VIDEO ? 'video' : 'file'
+      const fileName = mItem.file_item?.file_name || mItem.image_item?.file_name || mItem.video_item?.file_name
+      // The advertised image and video sizes can describe the encrypted transfer.
+      const size = Number(mItem.file_item?.len)
+      const attachment: HistoryAttachment = {
+        kind, fileName, size: Number.isSafeInteger(size) && size >= 0 ? size : undefined
+      }
+      history.attachments.push(attachment)
+      try {
+        const dl = await downloadInboundMedia(
+          mItem,
+          this.store.inboundDir,
+          cdnBaseUrl,
+          (url, init) => this.fetchFn(url, { ...init, signal: AbortSignal.timeout(30_000) })
+        )
+        if (dl) {
+          downloaded.push(dl)
+          attachment.path = path.resolve(dl.path)
+          attachment.fileName ||= dl.fileName || path.basename(dl.path)
+          Object.assign(attachment, await attachmentFileMetadata(attachment.path))
+        } else {
+          attachment.error = '微信未提供可下载的附件'
+        }
+      } catch (err) {
+        attachment.error = historyError(err)
+        this.log(`Media download failed: ${String(err)}`)
+      }
+      if (attachment.error) {
+        history.status = 'error'
+        history.error = '部分或全部附件下载失败'
+      }
+    }
+
+    return downloaded
+  }
+
   private async handleInboundMessage(
     account: AccountRecord,
     msg: WeixinMessage,
     fromUserId: string
-  ): Promise<void> {
+  ): Promise<{ done: Promise<void> } | undefined> {
     const { text, rawText, quoteSummary, mediaItems } = extractMessageContent(msg)
     if (!rawText && !quoteSummary && !mediaItems.length) return
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
-    const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL
     const token = account.botToken
+    const receivedAt = this.clock.wallTime()
     const history: Omit<HistoryEntry, 'id'> = {
-      timestamp: msg.create_time_ms || Date.now(), direction: 'inbound', botName: 'WeChat',
+      timestamp: msg.create_time_ms || receivedAt, receivedAt, direction: 'inbound', botName: 'WeChat',
       text: rawText, quote: quoteSummary || undefined, attachments: [], status: 'ok'
     }
+    this.refreshBots()
+    const cfg = this.store.getConfig()
+    const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
+    const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
+    const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
+    const downloaded = this.downloadInboundAttachments(mediaItems, account.cdnBaseUrl || DEFAULT_CDN_BASE_URL, history)
+    let queued = false
     try {
-      const downloaded: DownloadedMedia[] = []
-      for (const mItem of mediaItems) {
-        const kind = mItem.type === MessageItemType.IMAGE ? 'image' :
-          mItem.type === MessageItemType.VIDEO ? 'video' : 'file'
-        const fileName = mItem.file_item?.file_name || mItem.image_item?.file_name || mItem.video_item?.file_name
-        const size = Number(mItem.file_item?.len ?? mItem.image_item?.mid_size ?? mItem.video_item?.video_size)
-        const attachment: HistoryAttachment = {
-          kind, fileName, size: Number.isSafeInteger(size) && size >= 0 ? size : undefined
-        }
-        history.attachments.push(attachment)
-        try {
-          const dl = await downloadInboundMedia(
-            mItem,
-            this.store.inboundDir,
-            cdnBaseUrl,
-            this.fetchFn
-          )
-          if (dl) {
-            downloaded.push(dl)
-            attachment.path = path.resolve(dl.path)
-            attachment.fileName ||= dl.fileName || path.basename(dl.path)
-            Object.assign(attachment, await attachmentFileMetadata(attachment.path))
-          } else {
-            attachment.error = '微信未提供可下载的附件'
-          }
-        } catch (err) {
-          attachment.error = err instanceof Error ? err.message : String(err)
-          this.log(`Media download failed: ${String(err)}`)
-        }
-        if (attachment.error) {
-          history.status = 'error'
-          history.error = '部分或全部附件下载失败'
-        }
-      }
-
-      if (!text && downloaded.length === 0) {
-        const cfg = this.store.getConfig()
-        history.botName = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
-        history.status = 'error'
-        history.error ??= '未提供可投递的正文或附件'
-        return
-      }
-
-      this.refreshBots()
-      const cfg = this.store.getConfig()
-      const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
-      const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
-      const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
-
       if (routeInfo.kind === 'list_agents') {
         history.botName = 'Command'
         const reply = formatAgentsListReply({
@@ -1575,10 +1650,11 @@ export class WeixinBridgeService {
 
       const targetBot = routeInfo.botName || entryBot
       history.botName = targetBot
+      history.agent = this.historyAgent(targetBot)
       if (this.bots.length === 0) {
         history.status = 'error'
         const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
-        history.error = reason
+        history.error = historyError(reason)
         await this.sendLoggedText({
           baseUrl,
           token,
@@ -1598,7 +1674,7 @@ export class WeixinBridgeService {
         return
       }
       const effectiveText = routeInfo.cleanText
-      if (!effectiveText && downloaded.length === 0) {
+      if (!effectiveText && mediaItems.length === 0) {
         history.status = 'error'
         history.error = '未提供要发送给 Bot 的正文或附件'
         await this.sendLoggedText({
@@ -1612,13 +1688,45 @@ export class WeixinBridgeService {
         return
       }
 
+
+      const targetId = this.bots.find((bot) => bot.name === targetBot)?.id
+      const key = JSON.stringify([fromUserId, cfg.routingMode, entryBot, defaultBot, targetBot, targetId])
+      const done = this.inboundBatches.add(key, {
+        account, fromUserId, contextToken: msg.context_token, targetBot, entryBot,
+        routingMode: cfg.routingMode, effectiveText, explicit: routeInfo.explicit, downloaded, history
+      }, mediaItems.length > 0)
+      queued = true
+      return { done }
+    } catch (err) {
+      history.status = 'error'
+      history.error = historyError(err)
+      throw err
+    } finally {
+      if (!queued) {
+        await downloaded
+        this.queueHistory(history)
+      }
+    }
+  }
+
+  private async dispatchInboundBatch(items: QueuedInbound[]): Promise<void> {
+    const first = items[0]
+    const { account, fromUserId, targetBot, entryBot, routingMode } = first
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
+    const token = account.botToken
+    const contextToken = [...items].reverse().find((item) => item.contextToken)?.contextToken
+    const effectiveText = items.map((item) => item.effectiveText).filter(Boolean).join('\n\n')
+    const quoteSummary = items.map((item) => item.history.quote).filter(Boolean).join('\n')
+    try {
+      const downloaded = (await Promise.all(items.map((item) => item.downloaded))).flat()
+      if (!effectiveText && !downloaded.length) return
       const tickets = this.store.getTypingTickets()
       if (!tickets[fromUserId]) {
         const cfgResp = await getConfig({
           baseUrl,
           token,
           ilinkUserId: fromUserId,
-          contextToken: msg.context_token,
+          contextToken,
           fetchFn: this.fetchFn
         }).catch(() => null)
         if (cfgResp?.typing_ticket) {
@@ -1630,9 +1738,9 @@ export class WeixinBridgeService {
         this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
       }
 
-      const isDirectMode = cfg.routingMode === 'direct'
+      const isDirectMode = routingMode === 'direct'
       const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
-      const timeStr = new Date(msg.create_time_ms || Date.now()).toLocaleString('zh-CN', {
+      const timeStr = new Date(first.history.timestamp).toLocaleString('zh-CN', {
         timeZone: 'Asia/Shanghai'
       })
 
@@ -1656,7 +1764,7 @@ export class WeixinBridgeService {
           `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --bot "${targetBot}" --history-req <本消息id> --text-file <文件> --file <附件路径>\`。_`
         ]
       } else {
-        const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
+        const fwdFile = this.store.filePath(`fwd-${randomUUID()}.txt`)
         const fwdBody = [
           quoteSummary ? `[引用内容] ${quoteSummary}\n` : '',
           downloaded.length > 0
@@ -1685,26 +1793,30 @@ export class WeixinBridgeService {
         ]
       }
 
-      const msgFile = this.store.filePath(`inbound-prompt-${Date.now()}.txt`)
+      const msgFile = this.store.filePath(`inbound-prompt-${randomUUID()}.txt`)
       this.store.ensureDirs()
       fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
       try {
+        const dispatchedAt = this.clock.wallTime()
         const { requestId } = this.dispatchToOrca({
           targetBot,
           entryBot,
           bodyFilePath: msgFile,
-          routingMode: cfg.routingMode,
+          routingMode,
           subject: effectiveText
             ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
             : '微信附件消息'
         })
         if (requestId) {
-          history.requestId = requestId
+          for (const { history } of items) history.requestId = requestId
           this.trackPendingReq(requestId, {
             botName: targetBot,
-            explicit: routeInfo.explicit,
+            explicit: items.some((item) => item.explicit),
             fromUserId,
-            createdAt: Date.now()
+            createdAt: first.history.receivedAt ?? first.history.timestamp,
+            dispatchedAt,
+            responderBot: isDirectEntry ? targetBot : entryBot,
+            targetAgent: first.history.agent
           })
         }
         this.store.appendActivity({
@@ -1717,16 +1829,18 @@ export class WeixinBridgeService {
         this.emit()
       } catch (err) {
         const reason = describeOrcaFailure(err, { bot: targetBot })
-        history.status = 'error'
-        history.error = reason
+        for (const { history } of items) {
+          history.status = 'error'
+          history.error = historyError(reason)
+        }
         const logPath = this.writeErrorLog('dispatch', err, {
           targetBot,
           entryBot,
-          routingMode: cfg.routingMode,
+          routingMode,
           fromUserId
         })
         this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
-        await this.stopTypingNow(baseUrl, token, fromUserId)
+        if (!this.hasPendingFrom(fromUserId)) await this.stopTypingNow(baseUrl, token, fromUserId)
         this.store.appendActivity({
           timestamp: Date.now(),
           direction: 'inbound',
@@ -1740,26 +1854,38 @@ export class WeixinBridgeService {
           token,
           to: fromUserId,
           text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
-          contextToken: msg.context_token,
+          contextToken,
           fetchFn: this.fetchFn
-        }, history.botName).catch(() => {})
+        }, targetBot).catch(() => {})
       } finally {
         try {
           fs.unlinkSync(msgFile)
         } catch {}
       }
     } catch (err) {
-      history.status = 'error'
-      history.error = err instanceof Error ? err.message : String(err)
+      for (const { history } of items) {
+        history.status = 'error'
+        history.error = historyError(err)
+      }
       throw err
     } finally {
-      await appendHistory(this.store.dir, history)
+      for (const { history } of items) this.queueHistory(history)
     }
   }
 
   // -------------------------------------------------------------------------
   // Orca Reply Forwarder Loop
   // -------------------------------------------------------------------------
+
+  private hasPendingFrom(fromUserId: string): boolean {
+    return [...this.pendingReqs.values()].some((item) => item.fromUserId === fromUserId)
+  }
+
+  private historyAgent(botName?: string): string | undefined {
+    if (!botName) return undefined
+    const agent = this.bots.find((bot) => bot.name.toLowerCase() === botName.toLowerCase())?.agent.trim()
+    return agent && agent !== 'bot' ? agent : undefined
+  }
 
   private async pollOrcaInboxOnce(account: AccountRecord): Promise<number> {
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
@@ -1805,20 +1931,9 @@ export class WeixinBridgeService {
         return null
       }
 
-      // Map bot session handle -> tracked pending requestId from our own outbound questions
-      // (Orca's "ended its turn without..." fallback notices often omit payload.requestId).
-      const sessionToPendingReqId = new Map<string, string>()
-      for (const m of messages) {
-        const msgId = String(m.id || '')
-        if (!msgId || !this.pendingReqs.has(msgId)) continue
-        const toSession = String((m as { to?: unknown; to_handle?: unknown }).to || (m as { to_handle?: unknown }).to_handle || '').trim()
-        if (toSession && !sessionToPendingReqId.has(toSession)) {
-          sessionToPendingReqId.set(toSession, msgId)
-        }
-      }
-
-      const fallbackCandidates: Array<{ reqId: string; bodyText: string; fromLabel: string }> = []
-      const answeredReqIds = new Set<string>()
+      const now = this.clock.now()
+      let consumedNotices: Map<string, number> | undefined
+      const answers: Array<{ reqId: string; botFrom: string; bodyText: string }> = []
 
       for (const m of messages) {
         const payloadObj = parsePayload(m.payload)
@@ -1838,11 +1953,40 @@ export class WeixinBridgeService {
         // 1.4.300+: "ended its turn without answering your question, ...") so we can notify
         // the user after a brief grace window if no real answer arrives.
         if (/\bended its turn without\b/i.test(bodyText)) {
-          const matchedReqId =
-            (reqId && this.pendingReqs.has(reqId) ? reqId : '') ||
-            (rawFrom ? sessionToPendingReqId.get(rawFrom) || '' : '')
-          if (matchedReqId) {
-            fallbackCandidates.push({ reqId: matchedReqId, bodyText, fromLabel: botFrom })
+          if (msgId && (consumedNotices ??= this.store.getConsumedFallbackNotices()).has(msgId)) continue
+          let matched = reqId
+          if (!matched && msgId && rawFrom) {
+            const createdAt = inboxTimestamp(m.created_at)
+            if (createdAt === null) continue
+            matched = this.fallbackNoticeOwners.get(msgId) ?? ''
+            if (!this.fallbackNoticeOwners.has(msgId)) {
+              // Infer the owner only when a notice can be tied to one question.
+              // Include answered questions so a stale notice cannot migrate to a newer request.
+              const to = String(m.to_handle || m.to || '')
+              const questions = messages.filter((item) => item.type === 'question' &&
+                String(item.to_handle || item.to || '') === rawFrom &&
+                (!to || String(item.from_handle || item.from || '') === to))
+              if (questions.length === 1) {
+                const candidate = String(questions[0].id || '')
+                const target = this.pendingReqs.get(candidate)
+                if (target && createdAt > Math.max(target.createdAt, target.dispatchedAt ?? 0)) matched = candidate
+              }
+              if (matched) this.fallbackNoticeOwners.set(msgId, matched)
+              if (this.fallbackNoticeOwners.size > 500) {
+                const oldest = this.fallbackNoticeOwners.keys().next().value
+                if (oldest) this.fallbackNoticeOwners.delete(oldest)
+              }
+            }
+            const target = this.pendingReqs.get(matched)
+            if (!target || createdAt <= Math.max(target.createdAt, target.dispatchedAt ?? 0)) continue
+          }
+          if (this.pendingReqs.has(matched)) {
+            let fallback = this.fallbackSeenAt.get(matched)
+            if (!fallback) {
+              fallback = { seenAt: now, fromLabel: botFrom, ids: new Set() }
+              this.fallbackSeenAt.set(matched, fallback)
+            }
+            if (msgId) fallback.ids.add(msgId)
           }
           continue
         }
@@ -1852,11 +1996,17 @@ export class WeixinBridgeService {
         const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
         const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
         if (!reqMeta || !answerLike) continue
+        answers.push({ reqId, botFrom, bodyText })
+      }
 
-        answeredReqIds.add(reqId)
+      // Observe all fallback ids first even if the inbox returns a real answer above a notice.
+      for (const { reqId, botFrom, bodyText } of answers) {
+        const reqMeta = this.pendingReqs.get(reqId)
+        if (!reqMeta) continue
         const delivered = this.store.getDeliveredReqs()
         if (reqId && delivered[reqId]) {
           this.untrackPendingReq(reqId)
+          this.store.consumeFallbackNotices(this.fallbackSeenAt.get(reqId)?.ids ?? [])
           this.fallbackSeenAt.delete(reqId)
           continue
         }
@@ -1873,6 +2023,7 @@ export class WeixinBridgeService {
           Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
         const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
 
+        this.store.consumeFallbackNotices(this.fallbackSeenAt.get(reqId)?.ids ?? [])
         await this.sendLoggedText({
           baseUrl,
           token,
@@ -1880,13 +2031,16 @@ export class WeixinBridgeService {
           text: finalReply,
           contextToken,
           fetchFn: this.fetchFn
-        }, label || entryBot, reqId)
-        await this.stopTypingNow(baseUrl, token, toUserId)
+        }, label || entryBot, reqId, {
+          agent: this.historyAgent(botFrom || reqMeta.responderBot),
+          receivedAt: reqMeta.createdAt
+        })
         if (reqId) {
           this.store.markDeliveredReq(reqId)
           this.pendingReqs.delete(reqId)
           this.fallbackSeenAt.delete(reqId)
         }
+        if (!this.hasPendingFrom(toUserId)) await this.stopTypingNow(baseUrl, token, toUserId)
         forwarded += 1
         this.store.appendActivity({
           timestamp: Date.now(),
@@ -1900,40 +2054,36 @@ export class WeixinBridgeService {
 
       // If a tracked request received only an Orca fallback notice and no real answer within
       // the grace window, cancel typing and alert the owner on WeChat instead of hanging.
-      const now = Date.now()
-      const seenFallbackThisPass = new Set<string>()
-      for (const item of fallbackCandidates) {
-        if (seenFallbackThisPass.has(item.reqId) || answeredReqIds.has(item.reqId)) continue
-        seenFallbackThisPass.add(item.reqId)
-        const reqMeta = this.pendingReqs.get(item.reqId)
-        if (!reqMeta) continue
+      for (const [reqId, fallback] of this.fallbackSeenAt) {
+        const reqMeta = this.pendingReqs.get(reqId)
+        if (!reqMeta) {
+          this.fallbackSeenAt.delete(reqId)
+          continue
+        }
 
         const delivered = this.store.getDeliveredReqs()
-        if (delivered[item.reqId]) {
-          this.untrackPendingReq(item.reqId)
-          this.fallbackSeenAt.delete(item.reqId)
+        if (delivered[reqId]) {
+          this.untrackPendingReq(reqId)
+          this.store.consumeFallbackNotices(fallback.ids)
+          this.fallbackSeenAt.delete(reqId)
           continue
         }
 
-        const firstSeen = this.fallbackSeenAt.get(item.reqId)
-        if (firstSeen === undefined) {
-          this.fallbackSeenAt.set(item.reqId, now)
-          if (this.fallbackGraceMs > 0) continue
-        } else if (now - firstSeen < this.fallbackGraceMs) {
-          continue
-        }
+        if (now - fallback.seenAt < this.fallbackGraceMs) continue
 
         const latestAccount = this.store.getAccount()
         const toUserId = reqMeta.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
         if (!toUserId) continue
 
         const contextToken = this.store.getContextTokens()[toUserId]
-        const label = item.fromLabel || reqMeta.botName || 'Bot'
+        const label = fallback.fromLabel || reqMeta.botName || 'Bot'
         const alertText =
           `⚠️ 【${label}】本轮未正常返回（可能是模型限流、执行器初始化异常或网络波动）。\n` +
           `请稍后重试，或发送 /bots、/use <其他Bot> 切换备用机器人。`
 
-        await this.stopTypingNow(baseUrl, token, toUserId)
+        // Commit notice consumption before notifying. If a worker stops or a
+        // send fails midway, replaying the same notice cannot target a new request.
+        this.store.consumeFallbackNotices(fallback.ids)
         await this.sendLoggedText({
           baseUrl,
           token,
@@ -1941,10 +2091,11 @@ export class WeixinBridgeService {
           text: alertText,
           contextToken,
           fetchFn: this.fetchFn
-        }, label, item.reqId)
-        this.store.markDeliveredReq(item.reqId)
-        this.pendingReqs.delete(item.reqId)
-        this.fallbackSeenAt.delete(item.reqId)
+        }, label, reqId)
+        this.store.markDeliveredReq(reqId)
+        this.pendingReqs.delete(reqId)
+        this.fallbackSeenAt.delete(reqId)
+        if (!this.hasPendingFrom(toUserId)) await this.stopTypingNow(baseUrl, token, toUserId)
         forwarded += 1
         this.store.appendActivity({
           timestamp: Date.now(),
@@ -1962,7 +2113,7 @@ export class WeixinBridgeService {
   private async runOrcaReplyForwarder(account: AccountRecord, signal: AbortSignal): Promise<void> {
     while (!signal.aborted && this.running) {
       await this.pollOrcaInboxOnce(account)
-      await sleep(1500, signal)
+      await sleep(this.pendingReqs.size > 0 ? 400 : 1500, signal, this.clock)
     }
   }
 }

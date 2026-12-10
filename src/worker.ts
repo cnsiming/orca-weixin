@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { WeixinBridgeService, type WeixinBridgeOptions } from './bridge'
 import { queryHistory, readHistoryText } from './history'
-import { copyHistoryAttachmentPath } from './history-attachments'
+import { copyHistoryAttachmentPath, inspectHistoryAttachments, readHistoryImage } from './history-attachments'
 import type { RoutingMode, WeixinSnapshot } from './protocol'
 
 const STATUS_BAR_ID = 'weixin-status'
@@ -205,9 +205,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('weixin.history.page', async (query) =>
-    bridge.historyPreviews.hydrate(await queryHistory(bridge.store.dir, query)))
+    inspectHistoryAttachments(await queryHistory(bridge.store.dir, query)))
   orca.panels.handle('weixin.history.text', (position) => readHistoryText(bridge.store.dir, position))
   orca.panels.handle('weixin.history.attachment.copy', (locator) => copyHistoryAttachmentPath(bridge.store.dir, locator))
+  orca.panels.handle('weixin.history.attachment.image', (locator, { panel }) => {
+    if (panel.surface !== 'panel' || panel.contributionId !== 'weixin-history') {
+      throw new Error('只有聊天记录面板可以读取原图')
+    }
+    return readHistoryImage(bridge.store.dir, locator)
+  })
 
   // Palette & Status Bar commands
   orca.commands.register('weixin.status', async () => {

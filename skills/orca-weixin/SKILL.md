@@ -38,6 +38,8 @@ description: 通过本地 WeChat ClawBot (官方腾讯 iLink 协议) Orca 插件
   1. 执行提示中的 `orca orchestration send --to "bot:<目标Bot>" --type question ...`，记下原始微信请求 ID，并简短回复「已转交 `<目标Bot>` 处理…」。
   2. 目标 Bot 回复唤醒你后，在回复开头加上 `【<目标Bot>】\n` 写入临时文件，再执行 `node <pluginDir>/bin/orca-weixin.mjs send --bot "<目标Bot>" --history-req <原始微信请求ID> --text-file <临时文件>`。聊天记录将按目标 Bot 和原始请求关联这条回传。
 
+发送时已确认本次回答的模型和思考档位，可以附加 `--model <模型>` 和 `--effort <档位>`。信息无法确认时省略对应参数。
+
 ## 微信内置指令
 
 - `/agents` 或 `/bots`：查看本机可用 Orca Bot 列表与当前默认 Bot。
