@@ -85,6 +85,7 @@ export interface HistoryImageChunk {
 export interface HistoryPreview extends HistoryEntry {
   position: HistoryPosition
   hasMoreText: boolean
+  hasMoreQuote?: boolean
 }
 
 export interface HistoryPage {
@@ -184,7 +185,7 @@ declare module 'orca' {
     'weixin.config.update': { input: ConfigUpdateInput; output: WeixinSnapshot }
     'weixin.activity.clear': { output: WeixinSnapshot }
     'weixin.history.page': { input: HistoryQuery; output: HistoryPage }
-    'weixin.history.text': { input: HistoryPosition & { offset: number }; output: HistoryText }
+    'weixin.history.text': { input: HistoryPosition & { offset: number; part?: 'body' | 'quote' }; output: HistoryText }
     'weixin.history.attachment.copy': { input: HistoryAttachmentLocator; output: { copied: boolean } }
     'weixin.history.attachment.image': {
       input: HistoryAttachmentLocator & { offset: number }

@@ -6,6 +6,7 @@ import type { HistoryAttachment, HistoryEntry, HistoryPage, HistoryPosition, His
 const MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/
 const PAGE_SIZE = 20
 const PREVIEW_SIZE = 1_200
+const QUOTE_PREVIEW_SIZE = 600
 const TEXT_SIZE = 8_000
 const BLOCK_SIZE = 64 * 1024
 
@@ -21,6 +22,7 @@ function parseEntry(line: Buffer): HistoryEntry | null {
         (value.direction === 'inbound' || value.direction === 'outbound') &&
         (value.status === 'ok' || value.status === 'error')) {
     value.attachments = value.attachments.flatMap(normalizeAttachment)
+    if (typeof value.quote !== 'string') delete value.quote
     if (typeof value.error === 'string') value.error = value.error.slice(0, 500)
     for (const key of ['agent', 'model', 'effort'] as const) {
       if (typeof value[key] === 'string' && value[key].trim()) value[key] = value[key].trim().slice(0, 128)
@@ -152,9 +154,11 @@ export async function queryHistory(stateDir: string, query: HistoryQuery): Promi
         page.nextBefore = page.entries[PAGE_SIZE - 1].position.start
         break
       }
-      const preview = textSlice(body, 0, PREVIEW_SIZE)
+      const preview = textSlice(entry.text, 0, PREVIEW_SIZE)
+      const quote = entry.quote ? textSlice(entry.quote, 0, QUOTE_PREVIEW_SIZE) : null
       const { quote: _quote, ...metadata } = entry
       page.entries.push({ ...metadata, text: preview.text, hasMoreText: preview.nextOffset !== null,
+        ...(quote ? { quote: quote.text, hasMoreQuote: quote.nextOffset !== null } : {}),
         position: { month, id: entry.id, start, end } })
     }
     return page
@@ -165,11 +169,13 @@ export async function queryHistory(stateDir: string, query: HistoryQuery): Promi
 
 export async function readHistoryText(
   stateDir: string,
-  position: HistoryPosition & { offset: number }
+  position: HistoryPosition & { offset: number; part?: 'body' | 'quote' }
 ): Promise<HistoryText> {
-  const { offset } = position
+  const { offset, part } = position
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('聊天记录位置无效')
-  return textSlice(messageText(await readHistoryEntry(stateDir, position)), offset, TEXT_SIZE)
+  const entry = await readHistoryEntry(stateDir, position)
+  const text = part === 'body' ? entry.text : part === 'quote' ? entry.quote || '' : messageText(entry)
+  return textSlice(text, offset, TEXT_SIZE)
 }
 
 export async function readHistoryEntry(

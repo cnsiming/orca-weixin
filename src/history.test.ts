@@ -165,3 +165,37 @@ test('attachment cards and RPC verify identity, return original image chunks, an
   await assert.rejects(readHistoryImage(root, { ...entry.position, index: 0, offset: 0 }), /已不存在/)
   await assert.rejects(fs.stat(path.join(root, 'assets')), { code: 'ENOENT' })
 })
+
+test('history exposes bounded quote and body previews and independently returns complete parts', async (t) => {
+  const root = await fs.mkdtemp(path.join(process.env.ORCA_WEIXIN_STATE_DIR || os.tmpdir(), 'weixin-quote-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const timestamp = Date.parse('2026-06-02T00:00:00.000Z')
+  const quote = '上条中文消息 ' + '引用🙂'.repeat(2_500) + '引用搜索末尾'
+  const text = '本条正文' + '内容🙂'.repeat(2_500)
+  const record: Omit<HistoryEntry, 'id'> = {
+    timestamp, direction: 'outbound', botName: 'Codex', status: 'ok', attachments: [], text, quote
+  }
+  assert.equal(await appendHistory(root, record), true)
+  assert.equal(await appendHistory(root, { ...record, text: '旧消息', quote: undefined }), true)
+  const [legacy, quoted] = (await queryHistory(root, { month: '2026-06' })).entries
+  assert.equal(legacy.quote, undefined)
+  assert.equal(legacy.text, '旧消息')
+  assert.equal(quoted.hasMoreQuote, true)
+  assert.equal(quoted.hasMoreText, true)
+  assert.ok(quoted.quote!.length <= 600)
+  assert.ok(quoted.text.startsWith('本条正文'))
+  assert.equal((await queryHistory(root, { keyword: '引用搜索末尾' })).entries[0].id, quoted.id)
+
+  for (const [part, expected] of [['body', text], ['quote', quote]] as const) {
+    let actual = ''
+    let offset: number | null = 0
+    while (offset !== null) {
+      const chunk = await readHistoryText(root, { ...quoted.position, part, offset })
+      actual += chunk.text
+      offset = chunk.nextOffset
+    }
+    assert.equal(actual, expected)
+  }
+  const combined = await readHistoryText(root, { ...quoted.position, offset: 0 })
+  assert.ok(combined.text.startsWith('引用：上条中文消息'))
+})
